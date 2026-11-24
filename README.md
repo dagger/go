@@ -188,7 +188,7 @@ The package's run streams its JSON report through an indexer once. Each check
 reads its own one-line result, so total report size is independent of
 `File.contents` limits. Failure messages say only what failed: test output is
 in otelgotest's test spans, a failed build's in the build's span, and output
-outside any test, such as `TestMain`'s, in the indexer's logs.
+outside any test, such as `TestMain`'s, in the package's span.
 
 The checks read the filtered package and test collections. Only the packages
 that hold a selected test build and run, so the module's other packages do
