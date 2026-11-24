@@ -415,8 +415,9 @@ type GoDev {
     } rescue {
       err: Error => err.message
     }
-    assert(failed.contains("Go tests in sub:"), "a package failure did not name the package: " + failed)
-    assert(failed.contains("ran in sub"), "a test failure lost its subtest diagnostics: " + failed)
+    # The test's output is in its span, not repeated in the error.
+    assert(failed.contains("Go tests in sub: TestShared failed"), "a package failure did not name the package: " + failed)
+    assert(!failed.contains("\n"), "a test failure is not one line: " + failed)
     null
   }
 
@@ -1676,8 +1677,8 @@ type GoDev {
     )
     packages.get(key: "c").tests.test(ws)
     ranTests(raced, ws, ".", "c", ["TestOne", "TestCgoTag"])
-    # The racy test passes without -race, and with it fails reporting the data
-    # race: the diagnostic is in the failure of the test's own run.
+    # The racy test passes without -race, and with it fails: the data race's
+    # report is in the test's span, not repeated in the check's error.
     let plain = go(version: "1.27.3").modules(ws).get(key: ".").packages(ws)
     plain.get(key: "racy").tests.test(ws)
     ranTests(go(version: "1.27.3"), ws, ".", "racy", ["TestRacy"])
@@ -1691,7 +1692,7 @@ type GoDev {
     } rescue {
       err: Error => err.message
     }
-    assert(failed.contains("WARNING: DATA RACE"), "the race detector did not report the race: " + failed)
+    assert(failed.contains("Go tests in racy: TestRacy failed"), "the race detector did not fail the racy test: " + failed)
 
     let built = go(version: "1.27.3", buildFlags: ["-race"]).modules(ws).get(key: ".").packages(ws).get(key: "who").binary(ws)
     let said = raced.module(ws, ".", findUp: false).base(ws).withFile("/usr/local/bin/who", built).withExec(["who"]).stdout
@@ -2021,11 +2022,11 @@ type GoDev {
   The selected packages of a module take their test binaries from one set,
   and a package that doesn't build has its failure in the set, as go test
   reports it while it runs the packages that build: the others pass, the
-  package and the one that imports it fail with the compiler's error, and the
-  module's set of test binaries names each of them. A package outside the
-  selection is not in the set. A package whose directory is named like a
-  failure, as foo.failure, passes beside them: no failure is in a package's
-  place.
+  package and the one that imports it fail as not building, and the module's
+  set of test binaries names each of them with the compiler's error. A
+  package outside the selection is not in the set. A package whose directory
+  is named like a failure, as foo.failure, passes beside them: no failure is
+  in a package's place.
   """
   brokenPackageTestSetCheck: Void @check {
     let test = "import \"testing\"\n\nfunc TestOne(t *testing.T) {}\n"
@@ -2060,14 +2061,8 @@ type GoDev {
       results.good1 == "" and results.good2 == "" and results.root == "" and results.foo == "",
       "a package that builds failed: good1 " + results.good1 + ", good2 " + results.good2 + ", the root " + results.root + ", foo.failure " + results.foo,
     )
-    assert(
-      results.broken.hasPrefix("package failed to build\n") and results.broken.contains("undefined: undefinedSymbol"),
-      "the package that doesn't build: " + results.broken,
-    )
-    assert(
-      results.dep.hasPrefix("package failed to build\n") and results.dep.contains("undefined: undefinedSymbol"),
-      "the package that imports it: " + results.dep,
-    )
+    assert(results.broken == "package failed to build", "the package that doesn't build: " + results.broken)
+    assert(results.dep == "package failed to build", "the package that imports it: " + results.dep)
     let failure = {
       selected.testBinary(ws).entries
       "no failure"
@@ -2078,6 +2073,7 @@ type GoDev {
       failure.contains("Go package broken failed to build") and failure.contains("Go package dep failed to build"),
       "the set's failure did not name both packages: " + failure,
     )
+    assert(failure.contains("undefined: undefinedSymbol"), "the set's failure lost the compiler's error: " + failure)
     assert(
       failure.contains("good1") == false and failure.contains("good2") == false and failure.contains("foo.failure") == false,
       "the set's failure named a package that builds: " + failure,
@@ -3807,7 +3803,9 @@ type GoDev {
       selectionArgs,
       passed: 6,
       failed: 2,
-      messages: ["Go tests in m1/p1: package failed outside a selected test check", "teardown failure"],
+      # TestMain's own output is in the report indexer's logs: otelgotest logs
+      # no package-level output on the package span.
+      messages: ["Go tests in m1/p1: package failed outside a selected test check"],
     )
   }
 
@@ -3815,13 +3813,14 @@ type GoDev {
     let fixture = selectionFixture.withNewFile("m1/p1/tests_test.go", "package p1\nimport \"testing\"\nfunc TestFoo(t *testing.T) { t.Fatal(\"selected failure\") }\nfunc TestBar(t *testing.T) {}\n")
     # A test go test never builds is no check, even when selected by name.
     let constrained = fixture.withNewFile("m1/p1/constrained_test.go", "//go:build never\n\npackage p1\nimport \"testing\"\nfunc TestConstrained(t *testing.T) {}\n")
-    selectedCheck(ws, constrained, selectionArgs + ["--go-test=TestConstrained"], passed: 7, failed: 1, messages: ["selected failure"])
+    # The test's output is in its span, which a cached run does not report
+    # again; the check's error is the same either way.
+    selectedCheck(ws, constrained, selectionArgs + ["--go-test=TestConstrained"], passed: 7, failed: 1, messages: ["Go tests in m1/p1: TestFoo failed"])
   }
 
   # -failfast stops m1/p1 at TestFoo, so TestBar there never runs and fails.
-  # The helper's unit tests check its message: the report may show the shared
-  # run's test spans for TestBar's check instead of its error. m1/p2 is left
-  # out: go test starts no further package after a failure, so whether it runs
+  # The helper's unit tests check TestBar's message. m1/p2 is left out: go
+  # test starts no further package after a failure, so whether it runs
   # depends on whether it started before m1/p1 failed.
   selectedFailfastCheck(ws: Workspace!): Void @check {
     let fixture = selectionFixture.withNewFile("m1/p1/tests_test.go", "package p1\nimport \"testing\"\nfunc TestFoo(t *testing.T) { t.Fatal(\"selected failure\") }\nfunc TestBar(t *testing.T) {}\n")
@@ -3831,7 +3830,7 @@ type GoDev {
       selectionArgs.filter { arg => arg != "--go-package=m1/p2" },
       passed: 4,
       failed: 2,
-      messages: ["selected failure"],
+      messages: ["Go tests in m1/p1: TestFoo failed"],
       goflags: "-failfast",
     )
   }
@@ -3870,9 +3869,7 @@ type GoDev {
       ["--go-module=reporting"],
       passed: 1,
       failed: 1,
-      # The report shows the failing check and test diagnostics, but may hide
-      # the check's internal error when it has failing test spans.
-      messages: ["go-test=TestVisible", "undiscovered failure"],
+      messages: ["go-test=TestVisible", "Go tests in reporting/hidden: package failed outside a selected test check"],
     )
   }
 
@@ -3887,7 +3884,7 @@ type GoDev {
       ["--go-module=reporting"],
       passed: 1,
       failed: 2,
-      messages: ["undiscovered failure"],
+      messages: ["Go tests in reporting/hidden: TestKnownFailure failed", "Go tests in reporting/hidden: package failed outside a selected test check"],
     )
   }
 
