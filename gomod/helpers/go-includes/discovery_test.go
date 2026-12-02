@@ -331,10 +331,51 @@ func TestDiscoveryIndexOrdersNestedModuleByWorkspacePath(t *testing.T) {
 	}
 }
 
+// The index lists the modules with a go:generate line, in module order, so a
+// listing of generators reads the catalogues of those and no others. A
+// directive counts in a test file too, and does not without a command, with a
+// space after the slashes, or under testdata.
+func TestDiscoveryIndexListsModulesWithGenerate(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.mod":            "module example.com/root\n\ngo 1.26.1\n",
+		"main.go":           "package main\n\n//go:generate go version\nfunc main() {}\n",
+		"a/go.mod":          "module example.com/a\n\ngo 1.26.1\n",
+		"a/a.go":            "package a\n\n//go:generate go version\n",
+		"b/go.mod":          "module example.com/b\n\ngo 1.26.1\n",
+		"b/b_test.go":       "package b\nimport \"testing\"\nfunc TestB(t *testing.T) {}\n",
+		"c/go.mod":          "module example.com/c\n\ngo 1.26.1\n",
+		"c/sub/c_test.go":   "package sub\nimport \"testing\"\n//go:generate go version\nfunc TestC(t *testing.T) {}\n",
+		"d/go.mod":          "module example.com/d\n\ngo 1.26.1\n",
+		"d/d.go":            "package d\n\n//go:generate\n// go:generate go version\n",
+		"e/go.mod":          "module example.com/e\n\ngo 1.26.1\n",
+		"e/testdata/gen.go": "package ignored\n\n//go:generate go version\n",
+	})
+	output := t.TempDir()
+	if err := runAll([]string{"--root", root, "--output-dir", output}); err != nil {
+		t.Fatal(err)
+	}
+	catalog := readDiscoveryCatalog(t, output)
+	// The list is in the roots' order, which sorts each root's go.mod: the
+	// root module "." comes after "a" and "c".
+	var want []string
+	for _, root := range catalog.Roots {
+		if root == "." || root == "a" || root == "c" {
+			want = append(want, root)
+		}
+	}
+	if len(want) != 3 {
+		t.Fatalf("roots = %q; want \".\", \"a\" and \"c\" among them", catalog.Roots)
+	}
+	if !slices.Equal(catalog.Generators, want) {
+		t.Errorf("modules with a go:generate line = %q; want %q, the roots' order", catalog.Generators, want)
+	}
+}
+
 type completeDiscoveryCatalog struct {
-	Roots    []string
-	Modules  map[string][]string
-	Packages map[string][]discoveryPackage
+	Roots      []string
+	Generators []string
+	Modules    map[string][]string
+	Packages   map[string][]discoveryPackage
 }
 
 func catalogPackage(t *testing.T, catalog completeDiscoveryCatalog, module, directory string) discoveryPackage {
@@ -359,7 +400,8 @@ func readDiscoveryCatalog(t *testing.T, output string) completeDiscoveryCatalog 
 		t.Fatal(err)
 	}
 	complete := completeDiscoveryCatalog{
-		Roots: catalog.Roots, Modules: map[string][]string{}, Packages: map[string][]discoveryPackage{},
+		Roots: catalog.Roots, Generators: catalog.Generators,
+		Modules: map[string][]string{}, Packages: map[string][]discoveryPackage{},
 	}
 	for root, ordinal := range catalog.Modules {
 		data, err := os.ReadFile(filepath.Join(output, discoveryModulesDir, strconv.Itoa(ordinal)+".json"))

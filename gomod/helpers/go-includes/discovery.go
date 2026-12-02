@@ -39,7 +39,7 @@ var (
 
 func (index *localIndex) writeDiscovery(outDir string) error {
 	roots := append([]string{}, index.goModules()...)
-	catalog := discoveryCatalog{Roots: roots, Modules: map[string]int{}}
+	catalog := discoveryCatalog{Roots: roots, Modules: map[string]int{}, Generators: []string{}}
 	goFiles := index.goFileFacts()
 	moduleDir := filepath.Join(outDir, discoveryModulesDir)
 	if err := os.MkdirAll(moduleDir, 0o755); err != nil {
@@ -94,13 +94,18 @@ func (index *localIndex) writeDiscovery(outDir string) error {
 		// against: there the module's own directory sorts first, while among
 		// relative directories "-tools" would sort before ".".
 		sort.Slice(dirs, func(i, j int) bool { return path.Join(root, dirs[i]) < path.Join(root, dirs[j]) })
+		hasGenerate := false
 		for _, dir := range dirs {
 			k := []byte(kinds[dir])
 			sort.Slice(k, func(i, j int) bool { return k[i] < k[j] })
+			hasGenerate = hasGenerate || strings.ContainsRune(string(k), 'g')
 			moduleDiscovery.WriteString("package\t" + root + "\t" + dir + "\t" + string(k) + "\n")
 			pkg := path.Join(root, dir)
 			names := append([]string{}, packageTests[dir]...)
 			module.Packages = append(module.Packages, discoveryPackage{Directory: pkg, Tests: names})
+		}
+		if hasGenerate {
+			catalog.Generators = append(catalog.Generators, root)
 		}
 		module.Lines = strings.Split(strings.TrimSuffix(moduleDiscovery.String(), "\n"), "\n")
 		data, err := json.Marshal(module)
@@ -123,6 +128,8 @@ func (index *localIndex) writeDiscovery(outDir string) error {
 type discoveryCatalog struct {
 	Roots   []string       `json:"roots"`
 	Modules map[string]int `json:"modules"`
+	// Generators are the roots of the modules with a package line of kind g.
+	Generators []string `json:"generators"`
 	// Toolchain is which of the toolchain's own build tags the constraints of
 	// the test files that declare tests name, across every module. Discovery
 	// with a custom base asks the base's go only when one is named: GOFLAGS and

@@ -353,35 +353,84 @@ type Go {
       and excluding.any { p => paths.any { at => selectedBy(at, [p]) == false } } == false
   }
 
+  # A module's package lines, each split into its fields: "package", the module
+  # root, the module-relative directory and the kinds. Split once per line:
+  # each field taken is work for every package line, which counts on every
+  # build.
+  let packageLines(ws: Workspace!, modulePath: String!): [[String!]!]! {
+    moduleDiscoveryLines(ws, modulePath)
+      .filter { line => line.hasPrefix("package\t") }
+      .map { line => line.split("\t") }
+  }
+
+  # Whether the test or build setting admits a package line on its own: tests
+  # to run in a module the test setting selects, or a main package the build
+  # setting selects.
+  let testOrBuildSelected(fields: [String!]!): Boolean! {
+    let root = fields[1]!
+    let dir = fields[2]!
+    let kinds = fields[3]!
+    (hasKind(kinds, "t") and selectedBy(root, test)) or (
+      hasKind(kinds, "m") and buildSelected(root, dir)
+    )
+  }
+
+  # The workspace paths among keys that the generate setting selects. Its
+  # patterns are looked up in gomod, shared by every module, only when there is
+  # a key to select among and a pattern of that kind to look up: "**" matches
+  # every directory with Go files, so it needs no lookup.
+  let generateSelected(ws: Workspace!, keys: [String!]!): [String!]! {
+    if (keys.length == 0) {
+      keys
+    } else {
+      let empty: [String!]! = []
+      let included = generate.filter { p => p.hasPrefix("!") == false }
+      let excluded = generate.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
+      let everything = included.length == 0 or included.contains("**")
+      let includeDirs = if (everything) { empty } else {
+        lib.goFileDirectories(ws, included)
+      }
+      let excludeDirs = if (excluded.length == 0) { empty } else {
+        lib.goFileDirectories(ws, excluded)
+      }
+      keys.filter { key =>
+        (everything or includeDirs.contains(key)) and excludeDirs.contains(key) == false
+      }
+    }
+  }
+
+  # Workspace paths of the packages with a go:generate line, as discovery
+  # finds one, that the generate setting selects: the directories that may have
+  # a generator.
+  let generateCandidates(ws: Workspace!, modulePath: String!): [String!]! {
+    generateSelected(
+      ws,
+      packageLines(ws, modulePath)
+        .filter { fields => hasKind(fields[3]!, "g") }
+        .map { fields => pathIn(fields[1]!, fields[2]!) }
+        .uniq,
+    )
+  }
+
   # Workspace paths of the packages with something to do: tests to run in a
   # module the test setting selects, a main package the build setting selects,
   # or go:generate commands the generate setting selects.
   let packageKeys(ws: Workspace!, modulePath: String!): [String!]! {
-    let empty: [String!]! = []
-    let generateAll = generate.length == 1 and generate.contains("**")
-    let included = generate.filter { p => p.hasPrefix("!") == false }
-    let excluded = generate.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
-    # One gomod call, which every module's listing shares, rather than a glob
-    # of the workspace per module.
-    let includeDirs = if (generateAll) { empty } else {
-      lib.goFileDirectories(ws, included)
-    }
-    let excludeDirs = if (generateAll) { empty } else {
-      lib.goFileDirectories(ws, excluded)
-    }
-    # Split once per line: each field taken is work for every package line,
-    # which counts on every build.
-    moduleDiscoveryLines(ws, modulePath)
-      .filter { line => line.hasPrefix("package\t") }
-      .map { line => line.split("\t") }
+    let lines = packageLines(ws, modulePath)
+    # Only a go:generate line the other settings leave out needs the generate
+    # setting's selection.
+    let generateKeys = generateSelected(
+      ws,
+      lines
+        .filter { fields => hasKind(fields[3]!, "g") and testOrBuildSelected(fields) == false }
+        .map { fields => pathIn(fields[1]!, fields[2]!) },
+    )
+    lines
       .filter { fields =>
-        let root = fields[1]!
-        let dir = fields[2]!
-        let kinds = fields[3]!
-        let key = pathIn(root, dir)
-        (hasKind(kinds, "t") and selectedBy(root, test))
-          or (hasKind(kinds, "m") and buildSelected(root, dir))
-          or (hasKind(kinds, "g") and (generateAll or ((included.length == 0 or includeDirs.contains(key)) and excludeDirs.contains(key) == false)))
+        testOrBuildSelected(fields) or generateKeys.contains(pathIn(
+          fields[1]!,
+          fields[2]!,
+        ))
       }
       .map { fields => pathIn(fields[1]!, fields[2]!) }
       .uniq
@@ -479,6 +528,42 @@ type Go {
     )
   }
 
+  # The roots of the modules, at or below the working directory (see
+  # moduleRootsHere), that have a package line of kind g: the discovery index
+  # lists them, so a plan reads only their lines.
+  let generatorRoots(ws: Workspace!): [String!]! {
+    let withGenerate = JSON.decode(`${discoveryIndex(ws).field(path: ["generators"]).contents}`) :: [String!]!
+    moduleRootsHere(ws).filter { root => withGenerate.contains(root) }
+  }
+
+  """
+  Generators in the workspace, keyed by workspace-relative directory: the
+  directories, in the Go modules at or below the working directory, with a
+  go:generate command the generate setting selects.
+
+  A module whose scan failed offers a generator for each directory that may
+  have one, and running it raises the failure.
+  """
+  generators(ws: Workspace!): GoGenerators! {
+    let empty: [String!]! = []
+    let modules = generatorRoots(ws).map { root =>
+      let candidates = generateCandidates(ws, root)
+      let inputs = goModule(ws, root).generatorInputs(ws, candidates)
+      GoGeneratorModule(
+        keys: if (inputs.failure != null) { candidates } else {
+          inputs.directories.map { dir => dir.path }
+        },
+        generation: inputs,
+      )
+    }
+    GoGenerators(
+      paths: sorted(modules.reduce(empty) { keys, mod => keys + mod.keys }),
+      mountPath: workspaceMountPath,
+      tool: self,
+      modules: modules,
+    )
+  }
+
   let goModule(ws: Workspace!, modPath: String!): GoModule! {
     goModuleAt(modPath, workspaceMountPath)
   }
@@ -549,18 +634,10 @@ type GoPackages @collection {
       mountPath: mountPath,
       tool: tool,
       tests: entries.filter { entry => entry.directory == path }[0]!.tests,
-      generation: GoGenerateInputs(
-        modulePath: generation.modulePath,
-        source: generation.source,
-        version: generation.version,
-        failure: generation.failure,
-        directories: generation.directories.filter { dir => dir.path == path },
-      ),
     )
   }
 
   let module: GoModule!
-  let generation: GoGenerateInputs!
 
   """
   Binaries of the selected main packages for the engine's platform, one file
@@ -605,24 +682,102 @@ type GoPackages @collection {
   testBinary(ws: Workspace!): Directory! {
     module.testBinaryFiles(ws, gomod.hostPlatform, paths)
   }
+}
+
+"""
+Go generators in the workspace, keyed by workspace-relative directory: the
+directories, in the Go modules at or below the working directory, with a
+go:generate command the generate setting selects. A package of the same
+directory is a different item, in the package collection of its module: a
+package has tests, a binary and platforms, never a generator.
+"""
+type GoGenerators @collection {
+  paths: [String!]! @keys
+
+  let mountPath: String!
+  let tool: Go!
+
+  # The modules the keys are in, each with the inputs to generate in them.
+  let modules: [GoGeneratorModule!]!
 
   """
-  Run go generate in the selected packages.
+  The generator of this directory.
   """
-  generate(ws: Workspace!): Changeset! {
-    # Selected packages run in lexical order, sharing generated output.
-    if (paths.length == 0 or module.skipGenerate(ws)) {
-      directory.changes(directory)
-    } else {
-      let dirs = module.generateDirsIn(ws, paths)
-      if (dirs.length == 0) {
-        directory.changes(directory)
-      } else {
-        let before = directory.withDirectory(module.path, module.generateSource(ws))
-        let after = before.withDirectory(module.path, module.generatedTree(ws, dirs))
-        after.changes(before)
-      }
-    }
+  generator(path: String!): GoGenerator! @get {
+    let owner = modules.filter { mod => mod.keys.contains(path) }[0]!
+    GoGenerator(
+      path: path,
+      mountPath: mountPath,
+      tool: tool,
+      generation: owner.inputsFor([path]),
+    )
+  }
+
+  """
+  Run go generate in the selected generators, as one changeset.
+
+  A module's selected directories run in lexical order and share generated
+  output, as go generate runs them. Modules run independently of each other,
+  each from its own source, and their changes are merged: a module that
+  generates in a directory of another module's tree, as a nested module does
+  in its parent's, keeps what each module changed, and a merge conflict
+  between two modules' changes fails the call rather than one module's copy
+  replacing the other's. A module whose scan failed has nothing to run: its
+  generators raise the failure when run alone, and here it gives no changes.
+  """
+  generate: Changeset! {
+    let runs = modules
+      .map { mod => mod.inputsFor(paths) }
+      .filter { inputs => inputs.failure == null and inputs.directories.length > 0 }
+    changeset.withChangesets(
+      changes: runs.map { inputs =>
+        tool.goModuleAt(inputs.modulePath, mountPath).generateFrom(inputs)
+      },
+    )
+  }
+}
+
+# One module's share of the generators: the directories that are keys, and the
+# inputs to run go generate in them. When the module's scan failed, the keys
+# are every directory that may have a generator and the inputs hold the
+# failure instead of directories.
+type GoGeneratorModule {
+  let keys: [String!]!
+  let generation: GoGenerateInputs!
+
+  # The inputs to generate in the keys among paths, in lexical order.
+  let inputsFor(paths: [String!]!): GoGenerateInputs! {
+    GoGenerateInputs(
+      modulePath: generation.modulePath,
+      source: generation.source,
+      version: generation.version,
+      failure: generation.failure,
+      directories: generation.directories.filter { dir => paths.contains(dir.path) },
+    )
+  }
+}
+
+"""
+Run go generate in one directory.
+"""
+type GoGenerator {
+  """
+  Directory, relative to the workspace.
+  """
+  path: String!
+
+  let mountPath: String!
+  let tool: Go!
+  let generation: GoGenerateInputs!
+
+  """
+  Run go generate in this directory.
+
+  It runs alone: it does not see what the generators of other directories
+  write.
+  """
+  generate: Changeset! @generate {
+    tool.goModuleAt(generation.modulePath, mountPath).generateFrom(generation)
   }
 }
 
@@ -648,7 +803,6 @@ type GoPackage {
   let mountPath: String!
 
   let tool: Go!
-  let generation: GoGenerateInputs!
 
   let module(ws: Workspace!): GoModule! {
     tool.packageModule(ws, path, mountPath)
@@ -694,13 +848,6 @@ type GoPackage {
   """
   platforms: GoPlatforms! {
     GoPlatforms(names: gomod.goPlatforms, path: path, mountPath: mountPath, tool: tool)
-  }
-
-  """
-  Run go generate in this package.
-  """
-  generate: Changeset! @generate {
-    tool.goModuleAt(generation.modulePath, mountPath).generateFrom(generation)
   }
 }
 
@@ -880,7 +1027,6 @@ type GoModule {
       mountPath: mountPath,
       tool: tool,
       module: self,
-      generation: generationInputs(ws, paths),
       entries: records.map { pkg =>
         let dir = relativeDir(pkg.directory)
         GoPackageSelection(
@@ -1246,12 +1392,6 @@ type GoModule {
     }
   }
 
-  # The generate directories among the given workspace package paths, in
-  # lexical order.
-  let generateDirsIn(ws: Workspace!, pkgPaths: [String!]!): [String!]! {
-    generateDirectories(ws).filter { dir => pkgPaths.contains(dir) }
-  }
-
   # This module's tree as its generate container receives it.
   let generateSource(ws: Workspace!): Directory! {
     source(ws, generate: true).directory(path)
@@ -1270,12 +1410,23 @@ type GoModule {
     generateExecFrom(prepareGeneration(ws, dirs))
   }
 
-  let generationInputs(ws: Workspace!, pkgPaths: [String!]!): GoGenerateInputs! {
-    let failure = scanFailure(ws)
-    if (failure != null) {
-      GoGenerateInputs(modulePath: path, version: "", failure: failure, directories: [])
+  # The generation inputs of the directories that may have a generator (the
+  # candidates: see Go.generateCandidates), which are the ones gomod's scan
+  # lists as holding a go:generate command. A module with no candidate asks
+  # gomod nothing.
+  let generatorInputs(ws: Workspace!, candidates: [String!]!): GoGenerateInputs! {
+    if (candidates.length == 0) {
+      GoGenerateInputs(modulePath: path, version: "", directories: [])
     } else {
-      prepareGeneration(ws, generateDirsIn(ws, pkgPaths))
+      let failure = scanFailure(ws)
+      if (failure != null) {
+        GoGenerateInputs(modulePath: path, version: "", failure: failure, directories: [])
+      } else {
+        prepareGeneration(
+          ws,
+          discoveredGenerateDirectories(ws).filter { dir => candidates.contains(dir) },
+        )
+      }
     }
   }
 
@@ -1306,9 +1457,14 @@ type GoModule {
       directory.changes(directory)
     } else {
       let before = directory.withDirectory(path, inputs.source!.directory(path))
-      let after = before.withDirectory(path, generateExecFrom(inputs).directory("."))
+      let after = before.withDirectory(path, generatedFrom(inputs))
       after.changes(before)
     }
+  }
+
+  # This module's tree after go generate has run in the inputs' directories.
+  let generatedFrom(inputs: GoGenerateInputs!): Directory! {
+    generateExecFrom(inputs).directory(".")
   }
 
   let generateExecFrom(inputs: GoGenerateInputs!): Container! {
