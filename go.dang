@@ -255,14 +255,27 @@ type Go {
     }
   }
 
-  # A module's package directories, each with its test names in file and
-  # source order.
-  let modulePackageRecords(ws: Workspace!, root: String!): [{{directory: String!, tests: [String!]!}}!]! {
-    let empty: [{{directory: String!, tests: [String!]!}}!]! = []
-    if (moduleRoots(ws).contains(root)) {
-      JSON.decode(`${moduleDiscovery(ws, root).field(path: ["packages"]).contents}`) :: [{{directory: String!, tests: [String!]!}}!]!
+  # A module's catalogue, read from the scan at hand, by one read of its file:
+  # the lines of moduleDiscoveryLines and, when asked, its package directories,
+  # each with its test names in file and source order. A module the index does
+  # not list has none (named modules remain reachable even when discovery
+  # omits them).
+  let moduleCatalogue(scan: Directory!, root: String!, withPackages: Boolean!): {{lines: [String!]!, packages: [{{directory: String!, tests: [String!]!}}!]!}}! {
+    let noLines: [String!]! = []
+    let noPackages: [{{directory: String!, tests: [String!]!}}!]! = []
+    let index = scan.file("_discovery_index_.json").asJson
+    let roots = JSON.decode(`${index.field(path: ["roots"]).contents}`) :: [String!]!
+    if (roots.contains(root)) {
+      let ordinal = JSON.decode(`${index.field(path: ["modules", root]).contents}`) :: Int!
+      let catalogue = scan.file("_discovery_modules_/" + `${ordinal}` + ".json")
+      if (withPackages) {
+        JSON.decode(catalogue.contents) :: {{lines: [String!]!, packages: [{{directory: String!, tests: [String!]!}}!]!}}!
+      } else {
+        let read = JSON.decode(`${catalogue.asJson.field(path: ["lines"]).contents}`) :: [String!]!
+        {{lines: read, packages: noPackages}}
+      }
     } else {
-      empty
+      {{lines: noLines, packages: noPackages}}
     }
   }
 
@@ -357,8 +370,8 @@ type Go {
   # root, the module-relative directory and the kinds. Split once per line:
   # each field taken is work for every package line, which counts on every
   # build.
-  let packageLines(ws: Workspace!, modulePath: String!): [[String!]!]! {
-    moduleDiscoveryLines(ws, modulePath)
+  let packageLines(lines: [String!]!): [[String!]!]! {
+    lines
       .filter { line => line.hasPrefix("package\t") }
       .map { line => line.split("\t") }
   }
@@ -405,7 +418,7 @@ type Go {
   let generateCandidates(ws: Workspace!, modulePath: String!): [String!]! {
     generateSelected(
       ws,
-      packageLines(ws, modulePath)
+      packageLines(moduleDiscoveryLines(ws, modulePath))
         .filter { fields => hasKind(fields[3]!, "g") }
         .map { fields => pathIn(fields[1]!, fields[2]!) }
         .uniq,
@@ -415,8 +428,8 @@ type Go {
   # Workspace paths of the packages with something to do: tests to run in a
   # module the test setting selects, a main package the build setting selects,
   # or go:generate commands the generate setting selects.
-  let packageKeys(ws: Workspace!, modulePath: String!): [String!]! {
-    let lines = packageLines(ws, modulePath)
+  let packageKeys(ws: Workspace!, moduleLines: [String!]!): [String!]! {
+    let lines = packageLines(moduleLines)
     # Only a go:generate line the other settings leave out needs the generate
     # setting's selection.
     let generateKeys = generateSelected(
@@ -999,8 +1012,9 @@ type GoModule {
   Packages owned by this module. Nested Go modules have their own collection.
   """
   packages(ws: Workspace!): GoPackages! {
+    let catalogue = tool.moduleCatalogue(tool.discoveryScan(ws), path, skipTest == false)
     # In byte order already: discovery lists a module's packages by workspace path.
-    let paths = tool.packageKeys(ws, path)
+    let paths = tool.packageKeys(ws, catalogue.lines)
     let empty: [String!]! = []
     let records = if (skipTest) {
       # Build and generate can still offer packages in a module whose tests
@@ -1010,7 +1024,7 @@ type GoModule {
       # Both lists are in byte order. Select with a linear merge, avoiding a
       # search through every package record for each selected path.
       let next = 0
-      let selected = tool.modulePackageRecords(ws, path).filter { pkg =>
+      let selected = catalogue.packages.filter { pkg =>
         if (next < paths.length and pkg.directory == paths[next]!) {
           next = next + 1
           true
