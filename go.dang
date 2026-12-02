@@ -1004,13 +1004,18 @@ type GoModule {
 
   # The workspace directories among dirs that the generate setting selects.
   let selectGenerate(ws: Workspace!, dirs: [String!]!): [String!]! {
-    let included = generatePatterns.filter { p => p.hasPrefix("!") == false }
-    let excluded = generatePatterns.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
-    let includeDirs = matchingGenerateDirectories(ws, included)
-    let excludeDirs = matchingGenerateDirectories(ws, excluded)
-    dirs.filter { dir =>
-      (included.length == 0 or includeDirs.any { match => match == dir })
-        and excludeDirs.any { match => match == dir } == false
+    if (dirs.length == 0) {
+      # Most modules have none to select among: don't glob the workspace.
+      dirs
+    } else {
+      let included = generatePatterns.filter { p => p.hasPrefix("!") == false }
+      let excluded = generatePatterns.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
+      let includeDirs = matchingGenerateDirectories(ws, included)
+      let excludeDirs = matchingGenerateDirectories(ws, excluded)
+      dirs.filter { dir =>
+        (included.length == 0 or includeDirs.any { match => match == dir })
+          and excludeDirs.any { match => match == dir } == false
+      }
     }
   }
 
