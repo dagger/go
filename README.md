@@ -62,8 +62,11 @@ within each module or by their workspace path.
 | --------------------- | ------------------------------------------------------------- |
 | `modules`             | Filtered Go module collection; use `list` to read its items.    |
 | `module`              | The module containing a workspace path.                       |
+| `generators`          | Generators in the workspace, keyed by directory.              |
 
-On a package: `tests`, `binary`, `platforms` and `generate`.
+On a package: `tests`, `binary` and `platforms`.
+
+On a generator: `generate`.
 
 On a module: `packages`, `test`, `generate`, `skip-test`, `skip-generate`,
 `has-generate-directives`, `generate-directories`, `base`, `include`,
@@ -71,9 +74,10 @@ On a module: `packages`, `test`, `generate`, `skip-test`, `skip-generate`,
 
 #### Workspace inputs
 
-Test checks and package generators use prepared file views. They do not receive
-`Workspace`. The package collection prepares these inputs. Test and generation
-commands run only during evaluation.
+Test checks and generators use prepared file views. They do not receive
+`Workspace`. The package collection prepares the test inputs, and the generator
+collection the generation inputs. Test and generation commands run only during
+evaluation.
 
 Discovery still scans Go files across the workspace. A Go edit can therefore
 select checks in other modules. Build and module-level helpers still receive Workspace.
@@ -111,14 +115,15 @@ when tests expect the repository name in their working directory, e.g.
 root, e.g. `sdk/go/cmd/dagger`, which adds a `go-package` dimension. A directory is a package key when it has something to
 do: tests to run, a `main` package to build, or `go:generate` commands to run.
 Each package's tests are a collection too, keyed by function name, which adds
-`go-test`.
+`go-test`. A package has no generator: those are a collection of their own (see
+[Generate](#generate)).
 
 ```console
 $ dagger list go-packages -a
 $ dagger check --go --test --go-package=sdk/go
 $ dagger check --go --test --go-test=TestConnect
 $ dagger check --go --test --go-package=sdk/go --go-test=TestConnect
-$ dagger generate --go --go-package=sdk/go/internal/gen
+$ dagger generate --go --go-generator=sdk/go/internal/gen
 $ dagger check -l --all --go -f=cli     # one line per test, as flags to reuse
 ```
 
@@ -137,7 +142,10 @@ An explicit module's `packages` lookup is independent of the workspace cwd.
 Packages are accessed through their module, for example:
 `go.modules(ws).get(key: "sdk/go").packages(ws)`.
 There is no root `go.packages` API. To operate across modules, select each
-module's packages explicitly.
+module's packages explicitly. Generators are the other way round:
+`go.generators(ws)` is one collection for the workspace, scoped to the same
+modules as `modules`, and `--go-module` and the options of `modules` do not
+narrow it.
 
 #### Tests
 
@@ -263,14 +271,27 @@ segment, and `**` matches zero or more segments.
 For example: `["sdk/go/engineconn", "internal/**", "!internal/fixtures/**"]`.
 
 `go generate .` runs in each selected directory that has a generator command;
-`go:generate:include` alone is not one. Each such directory is a package with a
-`generate` generator and its `stale` check.
+`go:generate:include` alone is not one. Each such directory has a generator,
+`generate`, and its `stale` check, in the `generators` collection: one
+collection for the whole workspace, keyed by the directory relative to the
+workspace root, which adds a `go-generator` dimension. A directory with no such
+command, or one the `generate` setting leaves out, has none, so nothing is
+generated, and no check compares an empty change, for it.
 
-A package's `generate` runs against the committed source. Collection-level
-`generate` is now an ordinary helper; it does not replace item generators.
-Calling that helper explicitly runs its selected packages in lexical order,
-each seeing the preceding output. Modules run independently. Use an explicit
-coordinating call when generators require an order.
+```console
+$ dagger list go-generators -a
+$ dagger generate --go --go-generator=sdk/go/internal/gen
+```
+
+A generator's `generate` runs against the committed source, alone: it does not
+see what the generators of other directories write. Collection-level `generate`
+is an ordinary helper; it does not replace item generators. Calling that helper
+explicitly runs its selected directories in lexical order within each module,
+each seeing the preceding output. Modules run independently, each from its own
+source, and their changes are merged: a generator of a parent module that
+changes a file of a nested module keeps that change next to the nested module's
+own, and a merge conflict between two modules' changes fails the call.
+Use an explicit coordinating call when generators require an order.
 
 A directory can pick the container its generators run in with
 `//go:generate:container`, resolved with the caller's `Workspace.resolve` — a
@@ -281,8 +302,10 @@ container; when it changes, workspace files carry over so later commands still
 see earlier output. Without the directive, the directory uses the module's own
 base container.
 
-A package's own `generate` fails when the scan could not read its module,
-naming the file, while the manual `generate` helper skips that module (see below).
+A generator's own `generate` fails when the scan could not read its module,
+naming the file, while the collection's `generate` helper skips that module (see
+below). Every directory of such a module that may have a generator is listed, as
+that is all the scan can tell.
 
 Tests run with a nested Dagger engine, so a suite that drives Dagger works.
 
