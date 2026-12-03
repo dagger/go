@@ -30,6 +30,7 @@ func runAll(cliArgs []string) error {
 	goflags := flags.String("goflags", "", "GOFLAGS go test runs with, for the build tags discovery lists tests for")
 	goVersion := flags.String("go-version", "", "Go toolchain go test runs with, when not each module's go.mod version")
 	cgo := flags.Bool("cgo", false, "whether go test builds with cgo")
+	headersOnly := flags.Bool("headers-only", false, "write only the header pack, of the tree at root")
 	if err := flags.Parse(cliArgs); err != nil {
 		return err
 	}
@@ -40,6 +41,12 @@ func runAll(cliArgs []string) error {
 	index, err := indexLocal(*root)
 	if err != nil {
 		return err
+	}
+	if *headersOnly {
+		if err := os.MkdirAll(*outputDir, 0o755); err != nil {
+			return err
+		}
+		return index.writeHeaderPack(filepath.Join(*outputDir, headerPackFile))
 	}
 	if index.testConfig, err = newTestConfig(*goflags, *goVersion, *cgo); err != nil {
 		return err

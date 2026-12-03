@@ -1562,15 +1562,18 @@ type GoModule {
 
   # Form source views during input preparation, without setting up tools.
   let testInputs(ws: Workspace!): GoTestInputs! {
-    # Started first: before anything here reads the scan (headers).
+    # Started first: before anything here reads the scan (headers). The test
+    # holds its own source's headers (headersOf), not the workspace's, which
+    # change with any module's new file or import.
     let started = headers(ws)
+    let source = lib.at(path).sourceFromScan(ws, tool.discoveryScan(ws))
     GoTestInputs(
-      source: lib.at(path).sourceFromScan(ws, tool.discoveryScan(ws)),
+      source: source,
       testData: testData(ws),
       configs: gomod.daggerConfigs(ws),
       version: if (baseImage == null) { toolchainVersion(ws) } else { "" },
       importPath: importPath(ws),
-      headers: started,
+      headers: gomod.headersOf(source),
     )
   }
 
