@@ -584,3 +584,40 @@ func TestHeaderPackHoldsGoWork(t *testing.T) {
 		t.Errorf("the header pack doesn't hold go.work whole:\n%s", data)
 	}
 }
+
+// A build's source is scanned for its headers alone, and holds what the
+// workspace's scan holds of the same files.
+func TestHeadersOnlyWritesTheScansPack(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.mod":   "module example.com/root\n\ngo 1.26.1\n",
+		"main.go":  "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println() }\n",
+		"a/go.mod": "module example.com/a\n\ngo 1.26.1\n",
+		"a/a.go":   "package a\n\n//go:embed data\nvar data string\n",
+		"a/data":   "data\n",
+	})
+	scan, headers := t.TempDir(), filepath.Join(t.TempDir(), "output")
+	if err := runAll([]string{"--root", root, "--output-dir", scan}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAll([]string{"--headers-only", "--root", root, "--output-dir", headers}); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadDir(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 1 || written[0].Name() != headerPackFile {
+		t.Fatalf("wrote %v, want only %s", written, headerPackFile)
+	}
+	var packs [2]string
+	for i, dir := range []string{scan, headers} {
+		data, err := os.ReadFile(filepath.Join(dir, headerPackFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		packs[i] = string(data)
+	}
+	if packs[0] != packs[1] || !strings.Contains(packs[1], "a/a.go\n") {
+		t.Errorf("the header pack alone differs from the scan's:\n%q\n%q", packs[0], packs[1])
+	}
+}
