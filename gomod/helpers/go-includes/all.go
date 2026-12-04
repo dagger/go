@@ -31,11 +31,15 @@ func runAll(cliArgs []string) error {
 	goVersion := flags.String("go-version", "", "Go toolchain go test runs with, when not each module's go.mod version")
 	cgo := flags.Bool("cgo", false, "whether go test builds with cgo")
 	headersOnly := flags.Bool("headers-only", false, "write only the header pack, of the tree at root")
+	configs := flags.String("configs", "", "write only the patterns of this tree's Dagger configs that a test whose source is the tree at root can read")
 	if err := flags.Parse(cliArgs); err != nil {
 		return err
 	}
 	if *outputDir == "" {
 		return fmt.Errorf("--output-dir is required")
+	}
+	if *configs != "" {
+		return writeConfigPatterns(*root, *configs, *outputDir)
 	}
 
 	index, err := indexLocal(*root)
