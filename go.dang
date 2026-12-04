@@ -1564,13 +1564,14 @@ type GoModule {
   let testInputs(ws: Workspace!): GoTestInputs! {
     # Started first: before anything here reads the scan (headers). The test
     # holds its own source's headers (headersOf), not the workspace's, which
-    # change with any module's new file or import.
+    # change with any module's new file or import, and the Dagger configs it
+    # can read (configsFor), not every one, which change with any module's.
     let started = headers(ws)
     let source = lib.at(path).sourceFromScan(ws, tool.discoveryScan(ws))
     GoTestInputs(
       source: source,
       testData: testData(ws),
-      configs: gomod.daggerConfigs(ws),
+      configs: gomod.configsFor(source, gomod.daggerConfigs(ws)),
       version: if (baseImage == null) { toolchainVersion(ws) } else { "" },
       importPath: importPath(ws),
       headers: gomod.headersOf(source),
@@ -1582,10 +1583,11 @@ type GoModule {
   let wsTestInputs(ws: Workspace!): GoTestInputs! {
     # Started first: before anything here reads the scan (headers).
     let started = headers(ws)
+    let read = source(ws, test: true)
     GoTestInputs(
-      source: source(ws, test: true),
+      source: read,
       testData: testData(ws),
-      configs: gomod.daggerConfigs(ws),
+      configs: gomod.configsFor(read, gomod.daggerConfigs(ws)),
       version: if (baseImage == null) { toolchainVersion(ws) } else { "" },
       importPath: importPath(ws),
       headers: started,

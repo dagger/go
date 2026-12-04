@@ -751,6 +751,24 @@ type Gomod {
   }
 
   """
+  The files of configs, such as daggerConfigs gives, that a test of source can
+  read: those in or above a directory source holds a file in. A module the
+  test serves has files there.
+  """
+  configsFor(source: Directory!, configs: Directory!): Directory! {
+    let patterns = includesHelper
+      .withMountedDirectory("/ws", source)
+      .withMountedDirectory("/configs", configs)
+      .withExec(["go-includes", "--configs", "/configs", "--root", "/ws", "--output-dir", "/output"])
+      .file("/output/_configs_.inc")
+      .contents
+      .split("\n")
+      .filter { pattern => pattern != "" }
+    # An empty include list would take every file.
+    if (patterns.length == 0) { directory } else { configs.filter(include: patterns) }
+  }
+
+  """
   Go version of the image the source scanner is built and run in, and the
   fallback `defaultGoVersion` hands a module that declares no go directive.
 
