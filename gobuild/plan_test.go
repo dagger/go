@@ -672,6 +672,54 @@ func TestScriptNamesNoMachine(t *testing.T) {
 	}
 }
 
+// A dependency can have a pkg/tool directory of its own. Only the Go
+// toolchain's executable path changes to the host running the script.
+func TestScriptKeepsModuleToolSourcePath(t *testing.T) {
+	const moduleFile = "/go/pkg/mod/cuelang.org/go@v0.10.1/pkg/tool/cli/cli.go"
+	plan := mainLink("/usr/local/go/pkg/tool/linux_amd64/compile -o $WORK/b001/_pkg_.a -p main -pack " + moduleFile)
+	blocks, err := parsePlan(plan, testRoots)
+	if err != nil {
+		t.Fatal(err)
+	}
+	script := blocks["b001"].script(blocks, soloCompileC)
+	if !strings.Contains(script, "/usr/local/go/pkg/tool/$gohost/compile ") {
+		t.Errorf("the toolchain compiler was not adjusted for the script host:\n%s", script)
+	}
+	if !strings.Contains(script, moduleFile) {
+		t.Errorf("the dependency's source path was changed:\n%s", script)
+	}
+}
+
+func TestScriptToolDirectoryIsExecutableOnly(t *testing.T) {
+	const moduleFile = "/go/pkg/mod/example.com/dep@v1.0.0/pkg/tool/cli/compile"
+	const hostNamedModuleFile = "/go/pkg/mod/example.com/dep@v1.0.0/pkg/tool/linux_amd64/compile"
+	b := &block{id: "b001", name: "tools", importPath: "example.com/m", lines: []string{
+		"cat " + moduleFile,
+		"/bin/cat " + moduleFile,
+		"/bin/cat " + hostNamedModuleFile,
+		"/bin/cat " + hostNamedModuleFile + " -p foo",
+		`"/usr/local/go/pkg/tool/linux_amd64/compile" /tmp/lib.a`,
+		"TOOL=/usr/local/go/pkg/tool/linux_amd64/asm /usr/local/go/pkg/tool/linux_amd64/asm -p example.com/m ./x.s",
+		"TOOL=/usr/local/go/pkg/tool/linux_amd64/compile /usr/local/go/pkg/tool/linux_amd64/compile -o /tmp/a -p example.com/m ./x.go",
+		"/opt/wrap -v /usr/local/go/pkg/tool/linux_amd64/asm -p example.com/m ./x.s",
+	}}
+	script := b.script(map[string]*block{"b001": b}, soloCompileC)
+	for _, want := range []string{
+		"cat " + moduleFile,
+		"/bin/cat " + moduleFile,
+		"/bin/cat " + hostNamedModuleFile,
+		"/bin/cat " + hostNamedModuleFile + " -p foo",
+		`"/usr/local/go/pkg/tool/$gohost/compile" /tmp/lib.a`,
+		"TOOL=/usr/local/go/pkg/tool/linux_amd64/asm /usr/local/go/pkg/tool/$gohost/asm -p example.com/m ./x.s",
+		"TOOL=/usr/local/go/pkg/tool/linux_amd64/compile /usr/local/go/pkg/tool/$gohost/compile -c=" + soloCompileC + " ",
+		"/opt/wrap -v /usr/local/go/pkg/tool/$gohost/asm -p example.com/m ./x.s",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("script does not preserve executable position or input path %q:\n%s", want, script)
+		}
+	}
+}
+
 // The C compiler flags the go command adds after probing the compiler come
 // back, in the go command's places.
 func TestAddCFlags(t *testing.T) {
