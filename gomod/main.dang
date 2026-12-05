@@ -261,6 +261,19 @@ type Gomod {
   }
 
   """
+  The header pack of source's Go files and go.mod files alone, as the
+  workspace's scan writes the workspace's (go-includes): what a build of
+  source plans from. Keyed by its content.
+  """
+  headersOf(source: Directory!): File! {
+    includesHelper
+      .withMountedDirectory("/ws", source)
+      .withExec(["go-includes", "--headers-only", "--root", "/ws", "--output-dir", "/output"])
+      .file("/output/_headers_.gohdr")
+      .sync(keyByContent: true)
+  }
+
+  """
   go-includes for a platform, GOOS/GOARCH, built from gomod's own source in
   a pinned image by the engine's own Go toolchain, and declared as made for
   that platform: an engine of that platform finds the one an engine of
@@ -735,6 +748,24 @@ type Gomod {
   """
   daggerConfigs(ws: Workspace!): Directory! {
     ws.directory("/", include: ["**/dagger-module.toml", "**/dagger.json"])
+  }
+
+  """
+  The files of configs, such as daggerConfigs gives, that a test of source can
+  read: those in or above a directory source holds a file in. A module the
+  test serves has files there.
+  """
+  configsFor(source: Directory!, configs: Directory!): Directory! {
+    let patterns = includesHelper
+      .withMountedDirectory("/ws", source)
+      .withMountedDirectory("/configs", configs)
+      .withExec(["go-includes", "--configs", "/configs", "--root", "/ws", "--output-dir", "/output"])
+      .file("/output/_configs_.inc")
+      .contents
+      .split("\n")
+      .filter { pattern => pattern != "" }
+    # An empty include list would take every file.
+    if (patterns.length == 0) { directory } else { configs.filter(include: patterns) }
   }
 
   """
