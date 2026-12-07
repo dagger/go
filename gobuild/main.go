@@ -38,9 +38,9 @@ type Gobuild struct {
 
 func New(
 	// The image the build's own steps that run gohdr alone run in. It is the
-	// image of the Go version gomod's tools build with (Gomod.goImage of its
-	// scannerVersion), pinned by digest there, so a build pulls one Go
-	// image, which an engine image can ship.
+	// image gomod's tools build with (Gomod.toolImage), pinned by digest
+	// there, so a build pulls one Go image, which an engine image can
+	// ship.
 	toolImage string,
 	// gohdr, the build's own tool, which every plan, download and link that
 	// needs it mounts, for every machine an engine runs on (Gomod.gohdr).

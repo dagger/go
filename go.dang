@@ -115,6 +115,11 @@ type Go {
   }
 
   """
+  The tools' Go image (Gomod.toolImage), which an engine image checks and ships.
+  """
+  toolImage: String! { gomod.toolImage }
+
+  """
   Extra workspace files mounted for Go commands, as include patterns.
   """
   includeExtraFiles: [String!]! = []
@@ -466,7 +471,7 @@ type Go {
   fails, or doesn't match, fails the call.
   """
   moduleProxy(goSum: File!): Directory! {
-    gobuild(toolImage: gomod.goImage(gomod.scannerVersion), gohdr: gomod.gohdr, vcsImage: gomod.vcsImage).moduleProxy(
+    gobuild(toolImage: gomod.toolImage, gohdr: gomod.gohdr, vcsImage: gomod.vcsImage).moduleProxy(
       goSum: goSum,
       image: if (base == null) { gomod.goImage(version ?? gomod.scannerVersion) } else { "" },
       from: if (base == null) { null } else { base!.withoutEntrypoint },
@@ -957,7 +962,7 @@ type GoModule {
   ship. A public module's download that needs git runs again in the
   library's vcsImage.
   """
-  let builder: Gobuild! { gobuild(toolImage: gomod.goImage(gomod.scannerVersion), gohdr: gomod.gohdr, vcsImage: gomod.vcsImage) }
+  let builder: Gobuild! { gobuild(toolImage: gomod.toolImage, gohdr: gomod.gohdr, vcsImage: gomod.vcsImage) }
 
   """
   Whether tests are skipped for this module.
@@ -1380,7 +1385,7 @@ type GoModule {
   # module's defaults and its Go is the library's, whatever the module under
   # test sets: the tool is the same for every module.
   let toolBuild(source: Workspace!, root: String!, pkg: String!): File! {
-    Go(version: gomod.scannerVersion)
+    Go(base: container.from(gomod.toolImage))
       .goModuleAt(root, "/src")
       .binaryFile(source, gomod.hostPlatform, pkg)
   }

@@ -26,7 +26,7 @@ type E2e {
   """
   moduleTypesCheck: Void @check {
     let version = gomod.defaultGoVersion
-    assert(gomod.goImage(version).hasPrefix("golang:" + version), "the library lost its Go image helper")
+    assert(gomod.goImage(version) == "golang:" + version + "-alpine", "a module's Go image is not its version's tag: " + gomod.goImage(version))
     let mod = gomod.at(embedPath)
     assert(mod.path == embedPath, "the library did not return a module")
     assert(mod.selected([embedPath]), "the returned module lost its selection API")
