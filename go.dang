@@ -1765,10 +1765,12 @@ type GoModule {
   # have test files for the engine's platform, from one plan of them all, in
   # a directory relative to the module, each at <dir>/<name>.test as go test
   # -c names it. As go test, it builds with the containers' GOFLAGS and
-  # without the build setting's flags, which are go build's. With only, one
-  # of dirs, it holds that package's binary alone, from the same plan: it is
-  # ready once that binary links.
-  let testBinarySet(inputs: GoTestInputs!, dirs: [String!]!, only: String = null): Directory! {
+  # without the build setting's flags, which are go build's. A package whose
+  # build fails has the failure in testFailureAt(<dir>), in place of its
+  # binary, and the others have theirs (setBinary reads them). Every package
+  # that asks with the same dirs makes the same call, which the engine runs
+  # once: it is ready when the last of dirs has linked.
+  let testBinarySet(inputs: GoTestInputs!, dirs: [String!]!): Directory! {
     # Only what the binaries' build reads of the source (Gobuild.scope), so
     # an edit of any other file leaves the build cached.
     let read = builder.scope(
@@ -1794,8 +1796,31 @@ type GoModule {
       pkgs: dirs.map { dir => packageArg(dir) },
       downloads: tool.downloads,
       sharedImports: tool.sharedImports,
-      only: if (only == null) { null } else { packageArg(only!) },
     )
+  }
+
+  # Where a set, testBinarySet's directory, holds the build failure of the
+  # package in the module-relative directory dir: a file under .failures, a
+  # directory that ./... leaves out, so that no package is named into it
+  # whatever its own name is (Gobuild's failurePath).
+  let testFailureAt(dir: String!): String! {
+    if (dir == ".") { ".failures/.failure" } else { ".failures/" + dir + "/.failure" }
+  }
+
+  # A package's entry in a set, testBinarySet's directory: its test binary,
+  # or none when its test files are all for other platforms, or its build's
+  # failure. The binary is asked for first, so that a package that builds,
+  # which every check of it asks about, takes no more queries than that.
+  let setBinary(inputs: GoTestInputs!, set: Directory!, dir: String!): GoTestBinary! {
+    let name = testBinaryName(inputs.importPath, dir)
+    let at = if (dir == ".") { name } else { dir + "/" + name }
+    if (set.exists(at, expectedType: ExistsType.REGULAR_TYPE)) {
+      GoTestBinary(directory: dir, name: name, file: set.file(at))
+    } else if (set.exists(testFailureAt(dir), expectedType: ExistsType.REGULAR_TYPE)) {
+      GoTestBinary(directory: dir, name: name, failure: set.file(testFailureAt(dir)).contents)
+    } else {
+      GoTestBinary(directory: dir, name: name, file: null)
+    }
   }
 
   # One package's test binary, alone, in a directory as testBinarySet's: a
@@ -1840,8 +1865,9 @@ type GoModule {
 
   # The test binaries of dirs, each as a package's build gives it. When the
   # set builds, every package of it has its binary, or none when its test
-  # files are all for other platforms. When it fails, as go test still runs
-  # the packages that build, each package is built alone, and the one that
+  # files are all for other platforms, or its build's failure, as go test
+  # still runs the packages that build. When the set fails as a whole, as when
+  # a package can't load, each package is built alone, and the one that
   # fails has its error in place of a binary. A gccgo build has no set.
   # tools, which the tests will run with, build at the same time as the set,
   # rather than after it: they are a block, so that nothing builds them
@@ -1860,16 +1886,13 @@ type GoModule {
     }}
     let set = built.set
     dirs.map { dir =>
-      let name = testBinaryName(inputs.importPath, dir)
-      let at = if (dir == ".") { name } else { dir + "/" + name }
       if (set != null) {
-        GoTestBinary(directory: dir, name: name, file: if (set!.exists(at)) { set!.file(at) } else { null })
+        setBinary(inputs, set!, dir)
       } else {
         {
-          let one = testBinaryOne(inputs, dir).sync
-          GoTestBinary(directory: dir, name: name, file: if (one.exists(at)) { one.file(at) } else { null })
+          setBinary(inputs, testBinaryOne(inputs, dir).sync, dir)
         } rescue {
-          err: Error => GoTestBinary(directory: dir, name: name, failure: err.message)
+          err: Error => GoTestBinary(directory: dir, name: testBinaryName(inputs.importPath, dir), failure: err.message)
         }
       }
     }
@@ -2085,40 +2108,34 @@ type GoModule {
     )
   }
 
-  # The test binary of the package at dir, one of dirs, planned with dirs' as
-  # testBinaries plans them, but built alone: it is ready when its own link
-  # is, not when every one of dirs' is. When that fails, as when another of
-  # dirs can't load, or for gccgo, it is built as testBinaries builds it
-  # then. The tools the tests run with build at the same time, as there.
+  # The test binary of the package at dir, one of dirs, from the set of all
+  # of dirs, as testBinaries builds them: one call for the module, which every
+  # package of dirs asks for with the same arguments, so that the engine runs
+  # it once. When the set fails as a whole, as when another of dirs can't
+  # load, or for gccgo, it is built as testBinaries builds it then. The tools
+  # the tests run with build at the same time, as there.
   let selectedTestBinary(inputs: GoTestInputs!, dirs: [String!]!, dir: String!): GoTestBinary! {
-    let name = testBinaryName(inputs.importPath, dir)
-    let at = if (dir == ".") { name } else { dir + "/" + name }
     let built = {{
       tools: directory.withFile("otelgotest", testRunner).withFile(
         "go-test-report",
         testReportHelper,
       ).sync,
-      member: if (testGccgo(inputs)) { null } else {
+      set: if (testGccgo(inputs)) { null } else {
         {
-          testBinarySet(inputs, dirs, only: dir).sync
+          testBinarySet(inputs, dirs).sync
         } rescue {
           err: Error => null
         }
       }
     }}
-    let member = built.member
-    if (member != null) {
-      GoTestBinary(directory: dir, name: name, file: if (member!.exists(at)) {
-        member!.file(at)
-      } else { null })
+    let set = built.set
+    if (set != null) {
+      setBinary(inputs, set!, dir)
     } else {
       {
-        let one = testBinaryOne(inputs, dir).sync
-        GoTestBinary(directory: dir, name: name, file: if (one.exists(at)) {
-          one.file(at)
-        } else { null })
+        setBinary(inputs, testBinaryOne(inputs, dir).sync, dir)
       } rescue {
-        err: Error => GoTestBinary(directory: dir, name: name, failure: err.message)
+        err: Error => GoTestBinary(directory: dir, name: testBinaryName(inputs.importPath, dir), failure: err.message)
       }
     }
   }
@@ -2523,6 +2540,18 @@ type GoModule {
         downloads: tool.downloads,
         sharedImports: tool.sharedImports,
       )
+    }
+    built.sync rescue {
+      err: Error => raise "Go test binaries of module " + path + " for " + platform + ": " + err.message
+    }
+    # A package whose build failed has its failure in the set in place of its
+    # binary: this fails for it, as go test -c of the packages would, and the
+    # directory returned never holds one.
+    let failed = rels.filter { rel => built.exists(testFailureAt(rel), expectedType: ExistsType.REGULAR_TYPE) }
+    if (failed.length > 0) {
+      raise "Go test binaries of module " + path + " for " + platform + ": " + failed.map { rel =>
+        "Go package " + packagePath(rel) + " failed to build: " + built.file(testFailureAt(rel)).contents
+      }.join("\n")
     }
     let out = if (path == ".") { built } else { directory.withDirectory(path, built) }
     out.sync rescue {

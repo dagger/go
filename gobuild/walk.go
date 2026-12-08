@@ -127,6 +127,11 @@ type walker struct {
 	// this id links, which its main package compiles; nil for a binary. It
 	// waits for the step that writes it, which runs alongside the walk.
 	testmain func(id string) (*dagger.File, error)
+	// keepFailures is set for a walk whose packages each have a result of
+	// their own, as a set of test binaries does: a package whose build failed
+	// has the failure in its result (result.buildFailure), and the walk fails
+	// only for a failure that isn't one.
+	keepFailures bool
 }
 
 // profileOutput is the PGO profile step's output and where scripts read it.
@@ -164,7 +169,12 @@ type result struct {
 	// the dependency call built is no node of the walk that reads it.
 	importPath string
 	err        error // set before done closes; dependents read it
-	done       chan struct{}
+	// buildFailure is set with err when it is a package's build failing, as
+	// go test reports one: an exec of the build that exited non-zero, or a
+	// dependency's build failing so. Another error, such as an exec killed by
+	// a signal, a cancelled call or the engine's, isn't deterministic.
+	buildFailure bool
+	done         chan struct{}
 }
 
 // walk runs nodes and returns their results, with done's: the results of
@@ -211,6 +221,7 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 				<-dr.done
 				if dr.err != nil {
 					r.err = fmt.Errorf("%s: %w", dr.importPath, dr.err)
+					r.buildFailure = dr.buildFailure
 					return
 				}
 				if !n.Link {
@@ -290,6 +301,7 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 				// a hash of the whole binary on every link.
 				r.dir = out
 				r.file, r.err = r.dir.File(n.Output).Sync(ctx)
+				r.buildFailure = buildFailure(r.err)
 				r.err = execFailure(r.err)
 				return
 			}
@@ -298,6 +310,7 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 			// its dependents' execs cached.
 			r.dir = out
 			r.file, r.err = out.File(n.Output).Sync(ctx, core.FileSyncOpts{KeyByContent: true})
+			r.buildFailure = buildFailure(r.err)
 			r.err = execFailure(r.err)
 			switch {
 			case r.err != nil || !links:
@@ -315,7 +328,10 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 	wg.Wait()
 	var errs []string
 	for _, n := range nodes {
-		if r := results[n.ID]; r.err != nil {
+		// A walk that keeps failures leaves a package's build failure in its
+		// result. It still fails for any other: it isn't deterministic, such as
+		// an exec killed for memory, and the walk's result is cached.
+		if r := results[n.ID]; r.err != nil && !(w.keepFailures && r.buildFailure) {
 			errs = append(errs, r.err.Error())
 		}
 	}
@@ -665,6 +681,17 @@ func literalPatterns(paths []string) []string {
 		out[i] = b.String()
 	}
 	return out
+}
+
+// buildFailure is whether err, a package exec's, is its build failing: the
+// exec exited non-zero, as a compile or a link that reports an error does.
+// It isn't when a signal killed the exec, whose exit code is 128 and the
+// signal's number (137 for the kill the kernel gives a process out of
+// memory), or when no exec ran to the end, such as for a cancelled call: those
+// say nothing of the package, and the next run may not have them.
+func buildFailure(err error) bool {
+	var execErr *dagger.ExecError
+	return errors.As(err, &execErr) && execErr.ExitCode > 0 && execErr.ExitCode < 128
 }
 
 // execFailure is a package exec's failure with what the exec printed: the

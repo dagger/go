@@ -657,13 +657,6 @@ type GobuildTestBinariesOpts struct {
 	// Import paths whose packages are compiled in dependency calls of their
 	// own, as for Binary.
 	SharedImports []string
-	// One of pkgs, whose test binary alone is built: the same binary as the
-	// set's, from the same plan, which every caller with the same pkgs
-	// shares, but compiling only what it links, so it is ready when its own
-	// link is. Unlike TestBinary's set, a flag whose packages are those on
-	// go test's command line still applies to all of pkgs, as it does for
-	// the set.
-	Only string
 }
 
 // TestBinaries builds the test binaries of packages pkgs as go test -c
@@ -675,8 +668,17 @@ type GobuildTestBinariesOpts struct {
 // another's dependency. It returns a directory with each binary in its
 // package's directory, relative to workdir, named as go test -c names it,
 // e.g. "a/a.test". A package with no test files for the target, whose files
-// build constraints leave out, has none, as go test builds it none. With
-// only, it holds that package's binary alone.
+// build constraints leave out, has none, as go test builds it none.
+//
+// A package whose build fails has no binary, and go test, which runs the
+// packages that build, reports it alone: its failure is in the file
+// failurePath names, and the other packages have their binaries. Only a
+// build's own failure is reported so,
+// a compile or link that exited non-zero, or the failure of a package that
+// imports one (result.buildFailure). Any other fails the call, as does a
+// failure of the set as a whole, such as a package that can't load: the
+// call's result is kept, and a failure that the next run may not have must
+// not be.
 func (r *Gobuild) TestBinaries(base *Container, source *Directory, headers *File, mountPath string, pkgs []string, opts ...GobuildTestBinariesOpts) *Directory {
 	assertNotNil("base", base)
 	assertNotNil("source", source)
@@ -706,10 +708,6 @@ func (r *Gobuild) TestBinaries(base *Container, source *Directory, headers *File
 		// `sharedImports` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SharedImports) {
 			q = q.Arg("sharedImports", opts[i].SharedImports)
-		}
-		// `only` optional argument
-		if !querybuilder.IsZeroValue(opts[i].Only) {
-			q = q.Arg("only", opts[i].Only)
 		}
 	}
 	q = q.Arg("base", base)

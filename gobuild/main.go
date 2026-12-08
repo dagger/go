@@ -222,8 +222,17 @@ func (m *Gobuild) TestBinary(
 // another's dependency. It returns a directory with each binary in its
 // package's directory, relative to workdir, named as go test -c names it,
 // e.g. "a/a.test". A package with no test files for the target, whose files
-// build constraints leave out, has none, as go test builds it none. With
-// only, it holds that package's binary alone.
+// build constraints leave out, has none, as go test builds it none.
+//
+// A package whose build fails has no binary, and go test, which runs the
+// packages that build, reports it alone: its failure is in the file
+// failurePath names, and the other packages have their binaries. Only a
+// build's own failure is reported so,
+// a compile or link that exited non-zero, or the failure of a package that
+// imports one (result.buildFailure). Any other fails the call, as does a
+// failure of the set as a whole, such as a package that can't load: the
+// call's result is kept, and a failure that the next run may not have must
+// not be.
 func (m *Gobuild) TestBinaries(
 	ctx context.Context,
 	// The Go container to build in, as for Binary.
@@ -256,17 +265,9 @@ func (m *Gobuild) TestBinaries(
 	// own, as for Binary.
 	// +optional
 	sharedImports []string,
-	// One of pkgs, whose test binary alone is built: the same binary as the
-	// set's, from the same plan, which every caller with the same pkgs
-	// shares, but compiling only what it links, so it is ready when its own
-	// link is. Unlike TestBinary's set, a flag whose packages are those on
-	// go test's command line still applies to all of pkgs, as it does for
-	// the set.
-	// +optional
-	only string,
 ) (_ *dagger.Directory, rerr error) {
 	defer reportExec(&rerr)
-	return runTests(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, sharedImports, only)
+	return runTests(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, sharedImports)
 }
 
 // setMember builds pkg's test binary from the plan of set's, as TestBinary
@@ -282,7 +283,7 @@ func setMember(ctx context.Context, m *Gobuild, base *dagger.Container, image st
 			if d != dir {
 				continue
 			}
-			results, err := t.walk(ctx, closure(t.blocks, t.links[i]))
+			results, err := t.walk(ctx, closure(t.blocks, t.links[i]), false)
 			if err != nil {
 				return nil, err
 			}
@@ -292,45 +293,65 @@ func setMember(ctx context.Context, m *Gobuild, base *dagger.Container, image st
 	return nil, fmt.Errorf("go test package %s: no test files for the target among its set's", pkg)
 }
 
-// runTests builds pkgs' test binaries from one plan, or with only, that
-// package's alone, as TestBinaries does.
-func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string, only string) (*dagger.Directory, error) {
-	if only != "" && !slices.Contains(pkgs, only) {
-		return nil, fmt.Errorf("go test package %s is not among the set's packages", only)
-	}
+// failurePath is where the directory TestBinaries returns holds the build
+// failure of the package in the directory rel, relative to the module: a file
+// in a directory of its own, which no package can be. The packages go list
+// ./... matches are named by directories whose names don't start with a dot,
+// so no failure is a package's binary or in a package's directory, whatever
+// the package's name is.
+func failurePath(rel string) string {
+	return path.Join(".failures", rel, ".failure")
+}
+
+// runTests builds pkgs' test binaries from one plan, as TestBinaries does.
+func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string) (*dagger.Directory, error) {
 	out := core.NewDirectory()
 	t, err := planTestSet(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, shared)
 	if err != nil || t == nil {
 		return out, err
 	}
-	members := make([]int, len(t.links))
-	for i := range members {
-		members[i] = i
-	}
-	var keep map[string]bool
-	if only != "" {
-		// As setMember finds it. A package with no test files for the
-		// target has no link, and so no binary.
-		i := slices.Index(t.dirs, path.Join(mountPath, workdir, only))
-		if i < 0 {
-			return out, nil
-		}
-		members = []int{i}
-		keep = closure(t.blocks, t.links[i])
-	}
-	results, err := t.walk(ctx, keep)
+	results, err := t.walk(ctx, nil, true)
 	if err != nil {
 		return nil, err
 	}
-	for _, i := range members {
-		id := t.links[i]
+	for _, e := range t.entries(results) {
+		if e.failure != nil {
+			out = out.WithNewFile(failurePath(e.rel), e.failure.Error())
+		} else {
+			out = out.WithFile(e.path, e.file)
+		}
+	}
+	return out, nil
+}
+
+// setEntry is one package's entry in the directory runTests returns: its
+// binary at path, or its build failure, to be written at failurePath(rel),
+// for the package in the directory rel, relative to the module.
+type setEntry struct {
+	rel     string
+	path    string
+	file    *dagger.File
+	failure error
+}
+
+// entries are the set's entries, one for each package that has test files
+// for the target, from the walk's results.
+func (t *testsPlan) entries(results map[string]*result) []setEntry {
+	entries := make([]setEntry, len(t.links))
+	for i, id := range t.links {
 		rel := "."
 		if t.dirs[i] != t.cwd {
 			rel = strings.TrimPrefix(t.dirs[i], t.cwd+"/")
 		}
-		out = out.WithFile(path.Join(rel, t.blocks[id].out), results[id].file)
+		e := setEntry{rel: rel, path: path.Join(rel, t.blocks[id].out)}
+		if r := results[id]; r.err != nil {
+			e.failure = r.err
+		} else {
+			e.file = r.file
+		}
+		entries[i] = e
 	}
-	return out, nil
+	return entries
 }
 
 // testsPlan is one plan of several packages' test binaries, which a set of
@@ -434,9 +455,12 @@ func planTestSet(ctx context.Context, m *Gobuild, base *dagger.Container, image 
 // walk builds the plan's packages, or with keep, only those it keeps, and
 // returns their results by block id. The dependency call and the test mains
 // are the whole plan's either way, so every walk of the plan shares them.
-func (t *testsPlan) walk(ctx context.Context, keep map[string]bool) (map[string]*result, error) {
+// With keepFailures, a package whose build failed has its failure in its
+// result instead of failing the walk (walker.keepFailures).
+func (t *testsPlan) walk(ctx context.Context, keep map[string]bool, keepFailures bool) (map[string]*result, error) {
 	return t.b.walk(ctx, t.blocks, t.p.weights, t.p.cc, t.p.goDirs, keep, func(w *walker) error {
 		w.testmain = t.b.testmains(ctx, t.headers, t.flags, t.ips, t.srcDirs, t.links)
+		w.keepFailures = keepFailures
 		return nil
 	})
 }

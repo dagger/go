@@ -1872,6 +1872,79 @@ type GoDev {
   }
 
   """
+  The selected packages of a module take their test binaries from one set,
+  and a package that doesn't build has its failure in the set, as go test
+  reports it while it runs the packages that build: the others pass, the
+  package and the one that imports it fail with the compiler's error, and the
+  module's set of test binaries names each of them. A package outside the
+  selection is not in the set. A package whose directory is named like a
+  failure, as foo.failure, passes beside them: no failure is in a package's
+  place.
+  """
+  brokenPackageTestSetCheck: Void @check {
+    let test = "import \"testing\"\n\nfunc TestOne(t *testing.T) {}\n"
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/set\n\ngo 1.22\n")
+      .withNewFile("set.go", "package set\n")
+      .withNewFile("set_test.go", "package set\n\n" + test)
+      .withNewFile("foo.failure/foo.go", "package foo\n")
+      .withNewFile("foo.failure/foo_test.go", "package foo\n\n" + test)
+      .withNewFile("good1/good1.go", "package good1\n\n// Answer is the answer.\nfunc Answer() int { return 42 }\n")
+      .withNewFile("good1/good1_test.go", "package good1\n\n" + test)
+      .withNewFile("good2/good2.go", "package good2\n\nimport \"example.com/set/good1\"\n\n// Twice is twice the answer.\nfunc Twice() int { return 2 * good1.Answer() }\n")
+      .withNewFile("good2/good2_test.go", "package good2\n\n" + test)
+      .withNewFile("broken/broken.go", "package broken\n\n// Value doesn't build.\nvar Value = undefinedSymbol\n")
+      .withNewFile("broken/broken_test.go", "package broken\n\n" + test)
+      .withNewFile("dep/dep.go", "package dep\n\nimport \"example.com/set/broken\"\n\nvar _ = broken.Value\n")
+      .withNewFile("dep/dep_test.go", "package dep\n\n" + test)
+      .withNewFile("unselected/unselected.go", "package unselected\n")
+      .withNewFile("unselected/unselected_test.go", "package unselected\n\n" + test)
+      .asWorkspace
+    let packages = go(version: "1.27.3").modules(ws).get(key: ".").packages(ws)
+    let selected = packages.subset(keys: [".", "broken", "dep", "foo.failure", "good1", "good2"])
+    let results = {{
+      root: selected.get(key: ".").testResults.file("0").contents,
+      broken: selected.get(key: "broken").testResults.file("0").contents,
+      dep: selected.get(key: "dep").testResults.file("0").contents,
+      foo: selected.get(key: "foo.failure").testResults.file("0").contents,
+      good1: selected.get(key: "good1").testResults.file("0").contents,
+      good2: selected.get(key: "good2").testResults.file("0").contents,
+    }}
+    assert(
+      results.good1 == "" and results.good2 == "" and results.root == "" and results.foo == "",
+      "a package that builds failed: good1 " + results.good1 + ", good2 " + results.good2 + ", the root " + results.root + ", foo.failure " + results.foo,
+    )
+    assert(
+      results.broken.hasPrefix("package failed to build\n") and results.broken.contains("undefined: undefinedSymbol"),
+      "the package that doesn't build: " + results.broken,
+    )
+    assert(
+      results.dep.hasPrefix("package failed to build\n") and results.dep.contains("undefined: undefinedSymbol"),
+      "the package that imports it: " + results.dep,
+    )
+    let failure = {
+      selected.testBinary(ws).entries
+      "no failure"
+    } rescue {
+      err: Error => err.message
+    }
+    assert(
+      failure.contains("Go package broken failed to build") and failure.contains("Go package dep failed to build"),
+      "the set's failure did not name both packages: " + failure,
+    )
+    assert(
+      failure.contains("good1") == false and failure.contains("good2") == false and failure.contains("foo.failure") == false,
+      "the set's failure named a package that builds: " + failure,
+    )
+    assert(failure.contains("unselected") == false, "the set held a package outside the selection: " + failure)
+    let built = packages.subset(keys: [".", "foo.failure", "good1", "good2"]).testBinary(ws).entries
+    assert(
+      built.length == 4 and built.contains("set.test") and built.contains("foo.failure/") and built.contains("good1/") and built.contains("good2/"),
+      "the set of the packages that build holds: " + built.join(", "),
+    )
+  }
+
+  """
   A package's test binary taken from the module's whole collection is planned
   alone, as go test -c of the package plans it; one taken from a subset is
   planned with the subset's other packages, and no others. The base's go
