@@ -389,6 +389,83 @@ type Gomod {
   """
   let golangciLintCommit: String! = "7d9cbaf83a85addefb99346297301eeb321d98c6"
 
+  """
+  otelgotest for a platform, GOOS/GOARCH: the runner a Go test binary runs
+  under, which runs it as go test -json runs one and reports its tests as
+  spans. otel-go's, at otelGoCommit, built as testTool builds a tool.
+
+  One call for every test of every module, so a test pays for one request
+  rather than for its build's.
+  """
+  otelgotest(platform: String!): File! {
+    testTool(otelGoSource, "./cmd/otelgotest", "otelgotest", platform)
+  }
+
+  """
+  go-test-report (helpers/go-test-report) for a platform, GOOS/GOARCH: it
+  turns a package's go test -json report into one result per selected test.
+  Built from gomod's own source as testTool builds a tool, keyed by the
+  content of the files it builds from (toolSource), as gohdr is.
+  """
+  goTestReport(platform: String!): File! {
+    testTool(
+      toolSource(currentModule.source.directory("helpers/go-test-report")),
+      ".",
+      "go-test-report",
+      platform,
+    )
+  }
+
+  # The module otelgotest is built from: otel-go at otelGoCommit, with the Go
+  # files that aren't tests' and its go.mod and go.sum, each keyed by its
+  # content, for the reason writeManifest gives.
+  let otelGoSource: Directory! {
+    let tree = git("https://github.com/dagger/otel-go").commit(otelGoCommit).tree
+    let names = (["go.mod", "go.sum"] + tree.glob("*.go") + tree.glob("**/*.go")).uniq.filter { name =>
+      name.hasSuffix("_test.go") == false and name.split("/").contains("testdata") == false
+    }
+    names.reduce(directory) { dir, name =>
+      dir.withFile(name, tree.file(name).sync(keyByContent: true))
+    }
+  }
+
+  # The otel-go commit otelgotest is built from: one with its prebuilt mode,
+  # which runs a test binary as go test -json runs one. otel-go main after
+  # v1.47.0, whose tag predates the semconv v1.43.0 fix.
+  let otelGoCommit: String! = "e79f0e10530fd3b464640e2fb2036ca19d9c4382"
+
+  # A tool a test container runs: the main package pkg of source, a Go
+  # module, as name, for platform. Built in the pinned image whatever the
+  # module under test sets, so a module pinned to an older Go still gets it;
+  # without cgo, so it runs in whatever image the tests run in; and declared
+  # as made for platform, as includesHelperBinary is.
+  let testTool(
+    source: Directory!,
+    pkg: String!,
+    name: String!,
+    platform: String!,
+  ): File! {
+    let target = platform.split("/")
+    container
+      .from(toolImage)
+      # The same download retry as withGoCaches.
+      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withEnvVariable("CGO_ENABLED", "0")
+      .withEnvVariable("GOOS", target.takeFirst(1).join(""))
+      .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
+      .withoutEntrypoint
+      .withMountedDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(
+        ["go", "build", "-o", "/out/" + name, pkg],
+        disableDaggerInDagger: true,
+        noInit: true,
+      )
+      .directory("/out")
+      .withPlatform(platform: (platform :: Platform!))
+      .file(name)
+  }
+
   # A tool's directory: the main package pkg of source, built for each
   # machine an engine runs on under that machine's uname -m, and at name a
   # script that runs the one for the exec's machine. Each is built in the
