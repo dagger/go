@@ -1081,10 +1081,9 @@ type GoModule {
     configuredVersion ?? discoveredVersion(ws) ?? gomod.defaultGoVersion
   }
 
-  # The Go version this module's go.mod declares, as the scan reports it.
   let discoveredVersion(ws: Workspace!): String {
     let declared = moduleField(ws, 3)
-    if (declared == "") { null } else { declared }
+    if (declared == "") { null } else { gomod.toolchainVersion(declared) }
   }
 
   # This module's discovery lines: see Go.moduleDiscoveryLines.

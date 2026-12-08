@@ -2113,6 +2113,12 @@ type GoDev {
       newer.base(ws).withExec(["go", "version"]).stdout.contains("go1.26"),
       "a second module did not get its own toolchain",
     )
+    let newerWorkspace = directory
+      .withNewFile("go.mod", "module example.com/newer\n\ngo 1.27.999\n")
+      .withNewFile("newer.go", "package newer\n")
+      .asWorkspace
+    let newerPatch = go.module(newerWorkspace, ".").version(newerWorkspace)
+    assert(newerPatch == "1.27.999", "a patch newer than the pinned image's was not kept: " + (newerPatch ?? "<null>"))
 
     # An explicit version is used as written, so a patch release stays exact.
     let pinned = go(version: "1.26.1").module(ws, "fixtures/go-module-with-nested-module")

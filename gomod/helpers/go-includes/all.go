@@ -140,28 +140,12 @@ func (index *localIndex) goModules() []string {
 	return modules
 }
 
-// goVersion is the Go minor series this module's go directive asks for, or ""
-// when it declares none or its go.mod cannot be read.
-//
-// The series rather than the exact version: a go directive states a minimum,
-// "golang:1.26-alpine" is always that series' newest patch, and a go.mod
-// bumped to a patch Docker has not published yet would otherwise stop the
-// module being checked at all.
 func (index *localIndex) goVersion(moduleRoot string) string {
 	goMod, err := index.goMod(moduleRoot)
 	if err != nil || goMod.Go == nil {
 		return ""
 	}
-	return minorSeries(goMod.Go.Version)
-}
-
-// minorSeries truncates a Go version to major.minor.
-func minorSeries(version string) string {
-	parts := strings.SplitN(version, ".", 3)
-	if len(parts) < 2 {
-		return version
-	}
-	return parts[0] + "." + parts[1]
+	return goMod.Go.Version
 }
 
 // moduleSkipReason says why a directory holding a go.mod is not a Go module a

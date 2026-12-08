@@ -633,11 +633,16 @@ type Gomod {
   defaultGoVersion: String! { scannerVersion }
 
   """
-  The image goContainer starts from for a Go version: its tag, so a series
-  is its newest patch.
+  The image goContainer starts from for a Go version: toolImage for
+  scannerVersion, so a module on it shares the tools' image, and the tag
+  otherwise, so a series is its newest patch.
   """
   goImage(version: String!): String! {
-    "golang:" + version + "-alpine"
+    if (version == scannerVersion) {
+      toolImage
+    } else {
+      "golang:" + version + "-alpine"
+    }
   }
 
   """
@@ -645,10 +650,39 @@ type Gomod {
   named by digest, so a container from it needs no registry lookup and is
   the same in every session. This is the only definition of that image: go
   builds gobuild's own tool in it too, so the tools of this workspace and
-  gobuild's share one Go image. A module never runs in it: its go directive
-  can ask for a newer patch than the digest holds.
+  gobuild's share one Go image.
   """
   toolImage: String! = "golang:1.27-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
+
+  """
+  The Go version toolImage holds. Update both together, and the README.
+  """
+  scannerPatchVersion: String! = "1.27.3"
+
+  """
+  The version to ask goContainer for, for a module whose go directive says
+  `directive`.
+
+  The pinned image wherever its patch satisfies the directive, so modules on
+  any patch it covers share one image and one set of caches. A newer patch of
+  its series gets that exact patch's image: images set GOTOOLCHAIN=local, so
+  an older Go refuses the module. Any other series gets its series tag, which
+  is always that series' newest patch.
+  """
+  toolchainVersion(directive: String!): String! {
+    let series = directive.split(".").takeFirst(2).join(".")
+    if (series != scannerVersion) {
+      series
+    } else if (patchOf(directive) > patchOf(scannerPatchVersion)) {
+      directive
+    } else {
+      scannerVersion
+    }
+  }
+
+  let patchOf(version: String!): String! {
+    (version.split(".")[2] ?? "0").padLeft(4)
+  }
 
   """
   A Go image of scannerVersion with the version control commands a module's
@@ -1146,16 +1180,12 @@ type Module {
   }
 
   """
-  Go version this module's go.mod asks for, as a major.minor series, or null
-  when it declares no go directive.
-
-  The series rather than the exact version: a go directive states a minimum,
-  the series tag is always its newest published patch, and a go.mod bumped to a
-  patch that has no image yet would otherwise stop the module being checked.
+  Go version to check this module with, as Gomod.toolchainVersion picks it
+  for the module's go directive, or null when it declares none.
   """
   goVersion(ws: Workspace!): String {
     let declared = scanned(ws, false, false).file(outputStem + ".goversion").contents.trimSpace
-    if (declared == "") { null } else { declared }
+    if (declared == "") { null } else { gomod.toolchainVersion(declared) }
   }
 
   """
