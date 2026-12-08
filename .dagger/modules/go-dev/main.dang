@@ -1396,6 +1396,53 @@ type GoDev {
   }
 
   """
+  A custom base whose user is not root builds and tests as that base: the
+  build's own execs write under /, which that user can't, so they run as root,
+  and the tests run as the base's user, which every way of running a test
+  does. A module the go command fetches directly (GONOPROXY) downloads in the
+  base itself, as its user, with that user's git configuration: the only
+  thing that finds the module's repository here.
+  """
+  nonRootBaseCheck: Void @check {
+    let dep = directory
+      .withNewFile("go.mod", "module git.internal/dep.git\n\ngo 1.25\n")
+      .withNewFile("dep.go", "package dep\n\nconst Answer = 42\n")
+    let main = directory
+      .withNewFile("go.mod", "module example.com/nonroot\n\ngo 1.25\n\nrequire git.internal/dep.git v1.0.0\n")
+      .withNewFile("main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"git.internal/dep.git\"\n)\n\nfunc main() { fmt.Println(dep.Answer) }\n")
+      .withNewFile("main_test.go", "package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestNotRoot(t *testing.T) {\n\tif os.Getuid() == 0 {\n\t\tt.Fatal(\"the test ran as root\")\n\t}\n}\n")
+    let user = container
+      .from("golang:1.27.3-alpine")
+      .withExec(["apk", "add", "--no-cache", "git"])
+      .withExec(["adduser", "-D", "-u", "1001", "runner"])
+      .withDirectory("/src/dep", dep)
+      .withExec(["sh", "-c", "set -e; cd /src/dep; git init -q; git add -A; git -c user.name=t -c user.email=t@example.com commit -qm v1; git tag v1.0.0; mkdir /repos; git clone -q --bare /src/dep /repos/dep.git; chown -R runner /repos"])
+      .withUser("runner")
+      .withEnvVariable("HOME", "/home/runner")
+      .withExec(["git", "config", "--global", "url./repos/.insteadOf", "https://git.internal/"])
+      .withEnvVariable("GONOPROXY", "git.internal")
+      .withEnvVariable("GOSUMDB", "off")
+    let made = user
+      .withDirectory("/ws", main, owner: "runner")
+      .withWorkdir("/ws")
+      .withExec(["go", "mod", "tidy"])
+    let ws = made.directory("/ws").asWorkspace
+    let tool = go(base: user)
+    tool.module(ws, ".", findUp: false).test(ws)
+    let tests = tool.modules(ws).get(key: ".").packages(ws).get(key: ".").tests
+    tests.subset(keys: ["TestNotRoot"]).test(ws)
+    run(
+      tests.get(key: "TestNotRoot").test(
+        selection: tool.module(ws, ".", findUp: false).packages(ws).subset(keys: ["."]),
+      ),
+    )
+    let built = tool.modules(ws).get(key: ".").packages(ws).get(key: ".").binary(ws)
+    let out = container.from("golang:1.27.3-alpine").withFile("/usr/local/bin/nonroot", built).withExec(["nonroot"]).stdout
+    assert(out == "42\n", "the binary built in a base with a user printed: " + out)
+    null
+  }
+
+  """
   A build whose plan fails after planning its dependencies reports the go
   command's own error, though the plan printed many dependencies' steps, and
   blank lines around each, before it: here a cgo package with a flag that

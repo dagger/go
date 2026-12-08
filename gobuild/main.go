@@ -1107,6 +1107,20 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 	if image != "" {
 		from = core.NewContainer().From(image)
 	}
+	// Every exec of the build runs as root, whatever user a custom base is
+	// set to: they write under /, in /gobuild and the module cache, which
+	// that user can't, and nothing they make depends on who ran them. The
+	// tests run as the base's user, not here (go.dang's test exec). A root
+	// base is left as it is, so its execs keep their keys.
+	if from != nil {
+		user, err := from.User(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !isRoot(user) {
+			from = from.WithUser("0:0")
+		}
+	}
 	// The caller's own container downloads a private module, with its
 	// credentials; a public one downloads in the toolchain alone, with the
 	// caller's download settings. The caller is downloads when it's set.
@@ -1348,7 +1362,13 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 	if len(switched) > 0 {
 		entries = nil
 	} else {
-		d := &downloader{public: public, private: caller, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr}
+		// A private module downloads in the caller's own container, as its
+		// user, who may not be root.
+		var private *dagger.Container
+		if private, err = withGobuildWritable(ctx, caller); err != nil {
+			return nil, err
+		}
+		d := &downloader{public: public, private: private, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr}
 		// The modules the go command fetches directly rather than through a
 		// proxy: GONOPROXY's, or GOPRIVATE's when it's unset or empty.
 		if d.privatePatterns, err = firstEnv(ctx, caller, "GONOPROXY", "GOPRIVATE"); err != nil {
@@ -1442,6 +1462,27 @@ func weighSource(blocks map[string]*block, weights map[string]int64, sizes map[s
 		}
 		weights[id] = max(weights[id], w)
 	}
+}
+
+// isRoot reports whether a container's configured user, as its image sets
+// it, runs as root: unset, or root's name or id, with or without a group.
+func isRoot(user string) bool {
+	name, _, _ := strings.Cut(user, ":")
+	return name == "" || name == "root" || name == "0"
+}
+
+// withGobuildWritable is ctr with /gobuild a directory any user can write,
+// when ctr's user is not root: a download in it makes its files there, and
+// the mounts under /gobuild would leave it owned by root.
+func withGobuildWritable(ctx context.Context, ctr *dagger.Container) (*dagger.Container, error) {
+	user, err := ctr.User(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if isRoot(user) {
+		return ctr, nil
+	}
+	return ctr.WithDirectory("/", core.NewDirectory().WithNewDirectory("gobuild", core.DirectoryWithNewDirectoryOpts{Permissions: 0o777})), nil
 }
 
 // canonical is from with ctr's environment and nothing else of ctr's.

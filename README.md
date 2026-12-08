@@ -99,6 +99,8 @@ select checks in other modules. Build and module-level helpers still receive Wor
 `base` must carry a Go toolchain and any C/C++ dependencies the modules need.
 otelgotest is installed into it unless it already has one. It supplies its own
 toolchain, so `version` is ignored alongside it and recorded in `warnings`.
+A `base` whose user is not root works: the build's own steps run as root, and
+each package's tests run as the base's user.
 
 `goflags` is passed as-is, e.g. `-tags=extended,withdeploy`. Flags that take a
 value must use the `-flag=value` form, as Go requires inside `GOFLAGS`.
