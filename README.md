@@ -177,35 +177,40 @@ under `otelgotest -json`, with a report of its selected tests, and reads its
 own result from them. On an engine that passes a module's own objects to its
 functions by ID, every check of a package asks for the same results, which the
 engine makes once and shares, so the engine requests a check makes don't grow
-with its module. On older engines each check plans its package's run itself,
-as before, and the engine runs its commands once. The package's run evaluates
-nothing of the module's other packages but which ones are selected; it reads
-their directories from the selection. Separate modules use separate commands
-and their own toolchains.
+with its module. On an engine that doesn't, each check plans its package's run
+itself, and the engine runs its commands once. A package's run builds its test
+binary together with those of the module's other selected packages that have
+tests, in one call that every package of the selection shares, and then runs
+only its own binary. It reads the other packages' directories from the
+selection. Separate modules use separate commands and their own toolchains.
 
 The package's run streams its JSON report through an indexer once. Each check
-reads one bounded result file, so total report size is independent of
-`File.contents` limits. Failure messages retain the last 32 KiB of each
-diagnostic stream and mark truncated output; the full report remains in the
-package's execution container.
+reads one result file, so total report size is independent of `File.contents`
+limits. A test's failure message keeps the last 32 KiB of each diagnostic
+stream and marks truncated output; the full report remains in the package's
+execution container. A package that fails to build gives each of its selected
+tests the build's diagnostic instead.
 
 The checks read the filtered package and test collections. Only the packages
 that hold a selected test build and run, so the module's other packages do
-not. Their test binaries are planned together, as `go test` plans the packages
-on its command line, and each package's tests start once its own binary links.
-A package with tests selected out gets an anchored `-run` pattern of its own
-selected tests; a package with none selected out runs whole. A test name in
-two packages selects both; `--go-package` narrows that selection.
+not. Their test binaries are normally built together in one call for the
+module, as `go test` builds the packages on its command line, and a package's
+tests start once that call has given every package its binary or its build
+failure. With gccgo, or when the call fails as a whole, as when a package can't
+load, each package is built alone. A package with tests selected out gets an
+anchored `-run` pattern of its own selected tests; a package with none selected
+out runs whole. A test name in two packages selects both; `--go-package`
+narrows that selection.
 
 A failed test fails its own check. A package that fails to build fails its selected
 tests. Failed `TestMain` setup or teardown and failures from undiscovered tests
 also fail that package's selected checks. A selected test that did not run
-fails, saying so: one in a package that passed without it, one after the
-failure that stopped its package, as `-failfast` does, or one in a package
-`-failfast` never started after another failed. Test failure messages
-include subtest output. Otherwise, passing tests in other packages still pass.
-Logs and test spans belong to the check that starts its package's run; the
-package's other checks share its result.
+fails, saying so: one in a package that passed without it, or one after the
+failure that stopped its package, as `-failfast` does. Each package runs its
+own binary, so a failure in one package doesn't stop another's tests. Test
+failure messages include subtest output. Otherwise, passing tests in other
+packages still pass. Logs and test spans belong to the check that starts its
+package's run; the package's other checks share its result.
 
 `GoTests.test` remains a manual package helper, without a check marker. It does
 not replace individual checks. There is no `.batch` namespace.
