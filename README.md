@@ -171,14 +171,17 @@ narrow it.
 
 #### Tests
 
-Each selected test has its own check. A check runs its own package: that
-package's test binary, run once under `otelgotest -json`, with a report of its
-selected tests. Every check of a package builds the same commands, which the
-engine runs once and shares, and a check evaluates nothing of the module's
-other packages but which ones are selected, so the engine requests a check
-makes don't grow with its module; it only reads the other packages' directories
-from the selection. Separate modules use separate commands and their own
-toolchains.
+Each selected test has its own check. A check asks its package, taken from
+the selected packages, for `testResults`: that package's test binary, run once
+under `otelgotest -json`, with a report of its selected tests, and reads its
+own result from them. On an engine that passes a module's own objects to its
+functions by ID, every check of a package asks for the same results, which the
+engine makes once and shares, so the engine requests a check makes don't grow
+with its module. On older engines each check plans its package's run itself,
+as before, and the engine runs its commands once. The package's run evaluates
+nothing of the module's other packages but which ones are selected; it reads
+their directories from the selection. Separate modules use separate commands
+and their own toolchains.
 
 The package's run streams its JSON report through an indexer once. Each check
 reads one bounded result file, so total report size is independent of

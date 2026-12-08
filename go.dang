@@ -743,12 +743,24 @@ type GoPackages @collection {
   entries: [GoPackageSelection!]!
 
   package(path: String!): GoPackage! @get {
+    # The selected paths are in the entries' order, so one pass over both finds
+    # the selected packages with tests.
+    let next = 0
+    let testDirs = entries.filter { entry =>
+      if (next < paths.length and entry.directory == paths[next]!) {
+        next = next + 1
+        entry.tests.names.length > 0
+      } else {
+        false
+      }
+    }.map { entry => entry.directory }
     GoPackage(
       path: path,
       # Only a collection narrowed to the packages wanted plans their test
       # binaries together: a member of the module's whole collection would
       # plan, and compile the dependencies of, every package with tests.
       set: if (narrowed) { paths } else { [] },
+      testDirs: testDirs,
       mountPath: mountPath,
       tool: tool,
       tests: entries.filter { entry => entry.directory == path }[0]!.tests,
@@ -918,6 +930,10 @@ type GoPackage {
   # module's whole collection.
   let set: [String!]!
 
+  # The directories of the selected packages with tests in the collection this
+  # package was taken from, which testResults plans its test binary with.
+  let testDirs: [String!]!
+
   let mountPath: String!
 
   let tool: Go!
@@ -959,6 +975,15 @@ type GoPackage {
   """
   testBinary(ws: Workspace!): File! {
     module(ws).testBinaryFile(ws, gomod.hostPlatform, path, set)
+  }
+
+  """
+  Results of this package's selected tests, from one run of them: one file per
+  test, by its rank among them, empty when it passed, and otherwise its
+  failure. The package must have selected tests.
+  """
+  testResults: Directory! {
+    tests.module.selectedTestResults(tests.inputs!, testDirs, tests, tests.directory)
   }
 
   """
@@ -2013,30 +2038,25 @@ type GoModule {
   }
 
   """
-  Run the selected test name of the package at dir, a module-relative
-  directory, from its package's own run of the tests packages selects in it,
-  naming the package when it fails.
+  Results of tests, those selected in the package at dir, a module-relative
+  directory, from the package's own run of them: one file per test, by its
+  rank among them, empty when it passed. testDirs are the selected packages
+  with tests, in the workspace.
 
-  Every check of the package makes the same run, which the engine runs once.
   It evaluates nothing of the module's other packages but their directories,
-  which it reads from the selection, so the engine requests it makes don't
-  grow with the module.
+  which it is given, so the engine requests it makes don't grow with the
+  module.
   """
-  let runSelectedTest(
+  let selectedTestResults(
     inputs: GoTestInputs!,
-    packages: GoPackages!,
+    testDirs: [String!]!,
+    tests: GoTests!,
     dir: String!,
-    name: String!,
-  ): Void {
+  ): Directory! {
     # Only packages holding selected tests run: the module's other packages
     # failing would otherwise fail every check.
-    let selected = packages.entries.filter { entry =>
-      packages.paths.contains(entry.directory) and entry.tests.names.length > 0
-    }
-    let own = selected.filter { entry => relativeDir(entry.directory) == dir }
-    if (own.length == 0) { raise "Go package is outside the test selection: " + packagePath(dir) }
-    let tests = own[0]!.tests
-    if (tests.names.contains(name) == false) { raise "Go test is outside the selection: " + name }
+    let selected = testDirs.map { at => relativeDir(at) }
+    if (selected.contains(dir) == false) { raise "Go package is outside the test selection: " + packagePath(dir) }
     let selection = GoTestSelection(
       names: tests.names,
       directory: dir,
@@ -2053,20 +2073,16 @@ type GoModule {
     }
     let binary = selectedTestBinary(
       inputs,
-      selected.map { entry => relativeDir(entry.directory) },
+      selected,
       dir,
     )
-    let results = packageResults(
+    packageResults(
       testEnvFrom(inputs),
       inputs,
       binary,
       selection,
       run,
     )
-    # Numeric ranks avoid filename limits and collisions for Go identifiers.
-    let failure = results.file(`${selection.names.filter { other => other < name }.length}`).contents
-    if (failure != "") { raise "Go tests in " + packagePath(dir) + ": " + failure }
-    null
   }
 
   # The test binary of the package at dir, one of dirs, planned with dirs' as
@@ -2715,7 +2731,7 @@ type GoTests @collection {
   The test function with this name.
   """
   function(name: String!): GoTest! @get {
-    GoTest(name: name, directory: directory, module: module, inputs: inputs!)
+    GoTest(name: name, packagePath: module.packagePath(directory))
   }
 
   """
@@ -2748,16 +2764,25 @@ type GoTest {
   """
   name: String!
 
-  let directory: String!
-
-  let module: GoModule!
-  let inputs: GoTestInputs!
+  # The package's directory in the workspace, its key in a GoPackages.
+  let packagePath: String!
 
   """
   Run go tests
   """
   test(selection: GoPackages!): Void @check {
-    module.runSelectedTest(inputs, selection, directory, name)
+    if (selection.paths.contains(packagePath) == false) {
+      raise "Go package is outside the test selection: " + packagePath
+    }
+    # Every check of the package asks the engine for the same package and the
+    # same results, which are made once.
+    let pkg = selection.package(packagePath)
+    let names = pkg.tests.names
+    if (names.contains(name) == false) { raise "Go test is outside the selection: " + name }
+    # Numeric ranks avoid filename limits and collisions for Go identifiers.
+    let failure = pkg.testResults.file(`${names.filter { other => other < name }.length}`).contents
+    if (failure != "") { raise "Go tests in " + packagePath + ": " + failure }
+    null
   }
 }
 
