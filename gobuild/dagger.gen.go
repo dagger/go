@@ -697,7 +697,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg own", err))
 				}
 			}
-			return (*Gobuild).Discover(&parent, ctx, public, private, privatePatterns, gomodcache, sums, goenv, tags, imports, planImports, own)
+			var replaces []string
+			if inputArgs["replaces"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["replaces"]), &replaces)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg replaces", err))
+				}
+			}
+			return (*Gobuild).Discover(&parent, ctx, public, private, privatePatterns, gomodcache, sums, goenv, tags, imports, planImports, own, replaces)
 		case "LinkObjects":
 			var parent Gobuild
 			err = json.Unmarshal(parentJSON, &parent)

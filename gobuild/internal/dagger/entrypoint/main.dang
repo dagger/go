@@ -122,6 +122,7 @@ type Entrypoint implements ModuleEntrypoint {
             .withArg("imports", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), description: "The packages to follow, by the target's build constraints and by none,\nas sourceImports.outside lists them.", sourceMap: sourceMap("discovery.go", 62, 2))
             .withArg("planImports", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), sourceMap: sourceMap("discovery.go", 63, 2))
             .withArg("own", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)), description: "The paths of the build's modules that sums may also provide a package\nof (sourceImports.ownModules), whose packages the call neither\ndownloads nor follows, and reports as followed.", sourceMap: sourceMap("discovery.go", 67, 2))
+            .withArg("replaces", typeDef.withListOf(typeDef.withKind(TypeDefKind.STRING_KIND)).withOptional(true), description: "The build's replacements of a module by a version of another that sums\nnames a zip of (replacementsIn), each as the replaced module's path,\nthe replacement's and its version. A package of the\nreplaced module's path is the replacement's. Left out when there are\nnone, so no other build's call is keyed by it.", sourceMap: sourceMap("discovery.go", 74, 2))
         )
         .withFunction(
           function("LinkObjects", typeDef.withListOf(typeDef.withObject("File")))

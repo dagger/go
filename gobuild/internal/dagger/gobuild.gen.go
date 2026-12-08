@@ -348,6 +348,12 @@ type GobuildDiscoverOpts struct {
 	PrivatePatterns string
 
 	Tags []string
+	// The build's replacements of a module by a version of another that sums
+	// names a zip of (replacementsIn), each as the replaced module's path,
+	// the replacement's and its version. A package of the
+	// replaced module's path is the replacement's. Left out when there are
+	// none, so no other build's call is keyed by it.
+	Replaces []string
 }
 
 // Discover downloads, as discover does, the modules a build may read, from
@@ -374,6 +380,10 @@ func (r *Gobuild) Discover(public *Container, gomodcache string, sums string, go
 		// `tags` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Tags) {
 			q = q.Arg("tags", opts[i].Tags)
+		}
+		// `replaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Replaces) {
+			q = q.Arg("replaces", opts[i].Replaces)
 		}
 	}
 	q = q.Arg("public", public)

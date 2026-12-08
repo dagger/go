@@ -1292,6 +1292,7 @@ if [ -z "$mode" ] && [ -n "$(find "$src" -path '*/vendor/modules.txt' | head -n 
 fi
 printf '%s' "$mode" > /gobuild/mode
 : > /gobuild/sums
+: > /gobuild/replaces
 go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 [ "$mode" = vendor ] || {
 	gomods=$(` + strings.Join(listed, " ") + `)
@@ -1304,6 +1305,11 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		work=$(go env GOWORK)
 		for f in $gomods; do [ ! -f "${f%.mod}.sum" ] || cat "${f%.mod}.sum" >> /gobuild/sums; done
 		if [ -n "$work" ] && [ "$work" != off ] && [ -f "$work.sum" ]; then cat "$work.sum" >> /gobuild/sums; fi
+		# The replacements the go command applies are those of the main modules
+		# and the go.work, as it parses them. A failure loses only them, and the
+		# go command says why on stderr.
+		for f in $gomods; do go mod edit -json "$f" >> /gobuild/replaces || true; done
+		if [ -n "$work" ] && [ "$work" != off ]; then go work edit -json "$work" >> /gobuild/replaces || true; fi
 	fi
 }`
 	first, err := base.
@@ -1315,6 +1321,10 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		return nil, fmt.Errorf("go mod download: %w", withStderr(err))
 	}
 	sumFile, err := first.File("/gobuild/sums").Contents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	replaceFile, err := first.File("/gobuild/replaces").Contents(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1370,7 +1380,8 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		if private, err = withGobuildWritable(ctx, caller); err != nil {
 			return nil, err
 		}
-		d := &downloader{public: public, private: private, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr}
+		d := &downloader{public: public, private: private, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr,
+			replaces: replacementsIn(parseModuleReplaces(replaceFile), entries)}
 		// The modules the go command fetches directly rather than through a
 		// proxy: GONOPROXY's, or GOPRIVATE's when it's unset or empty.
 		if d.privatePatterns, err = firstEnv(ctx, caller, "GONOPROXY", "GOPRIVATE"); err != nil {

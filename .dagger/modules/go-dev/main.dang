@@ -1235,6 +1235,79 @@ type GoDev {
   }
 
   """
+  A go.mod that replaces a module with a fork under another module path
+  builds as the go command builds it: the fork's packages are the replaced
+  module's, and what they import is read, though nothing else of the build
+  imports it. Here the fork imports the root package of a module that the
+  project itself imports only a subpackage of. So it is when the replace
+  quotes its version, as a go.mod may, and when it is in the alternate go.mod
+  a -modfile flag names, which the build reads in place of the go.mod. A
+  replace of a version of a module that the build doesn't select is ignored,
+  as the go command ignores it, whether no proxy serves its replacement but
+  go.sum still names it, or the replacement is served and imports a module
+  no proxy serves that go.sum still names. The modules come from a file proxy in the base, as from
+  any module proxy.
+  """
+  renamedReplaceCheck: Void @check {
+    let util = directory
+      .withNewFile("go.mod", "module example.com/rnutil\n\ngo 1.25\n")
+      .withNewFile("util.go", "package rnutil\n\nconst Base = 40\n")
+      .withNewFile("sub/sub.go", "package sub\n\nconst Two = 2\n")
+    let stale = directory
+      .withNewFile("go.mod", "module example.com/rnstale\n\ngo 1.25\n")
+      .withNewFile("stale.go", "package rnstale\n\nconst Three = 3\n")
+    # A replacement of a version the build doesn't select, which imports a
+    # module no proxy serves.
+    let staleFork = directory
+      .withNewFile("go.mod", "module example.com/rnstalefork\n\ngo 1.25\n\nrequire example.com/rnolddep v1.0.0\n")
+      .withNewFile("stalefork.go", "package rnstale\n\nimport _ \"example.com/rnolddep\"\n\nconst Three = 3\n")
+    let oldDep = directory
+      .withNewFile("go.mod", "module example.com/rnolddep\n\ngo 1.25\n")
+      .withNewFile("old.go", "package rnolddep\n")
+    # A fork keeps the module path it was forked from.
+    let fork = directory
+      .withNewFile("go.mod", "module example.com/rnorig\n\ngo 1.25\n\nrequire example.com/rnutil v1.0.0\n")
+      .withNewFile("orig.go", "package rnorig\n\nimport \"example.com/rnutil\"\n\nconst Answer = rnutil.Base + 2\n")
+    let main = directory
+      .withNewFile("go.mod", "module example.com/rnapp\n\ngo 1.25\n\nrequire (\n\texample.com/rnorig v1.0.0\n\texample.com/rnstale v1.1.0\n\texample.com/rnutil v1.0.0\n)\n\nreplace example.com/rnorig => example.com/rnfork \"v1.0.0\"\n\nreplace example.com/rnstale v1.0.0 => example.com/rnstalefork v1.0.0\n\nreplace example.com/rnstale v0.9.0 => example.com/rnstalegone v1.0.0\n")
+      .withNewFile("main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/rnorig\"\n\t\"example.com/rnstale\"\n\t\"example.com/rnutil/sub\"\n)\n\nfunc main() { fmt.Println(rnorig.Answer, sub.Two, rnstale.Three) }\n")
+    # The proxy serves the fork under its own path, the go.sum is written from
+    # it, and the go command's own build of the project prints what the
+    # binary must.
+    let image = container.from("golang:1.27.3-alpine")
+    let made = image
+      .withExec(["apk", "add", "--no-cache", "zip"])
+      .withDirectory("/z/example.com/rnutil@v1.0.0", util)
+      .withDirectory("/z/example.com/rnfork@v1.0.0", fork)
+      .withDirectory("/z/example.com/rnstale@v1.1.0", stale)
+      .withDirectory("/z/example.com/rnstalefork@v1.0.0", staleFork)
+      .withDirectory("/z/example.com/rnolddep@v1.0.0", oldDep)
+      .withDirectory("/ws", main)
+      .withNewFile("/sums.sh", "set -e\nfor m in \"$@\"; do\n  go mod download -json example.com/$m@v1.0.0 > /dl.json\n  sum=$(grep -o '\"Sum\": \"h1:[^\"]*\"' /dl.json | cut -d'\"' -f4)\n  mod=$(grep -o '\"GoModSum\": \"h1:[^\"]*\"' /dl.json | cut -d'\"' -f4)\n  test -n \"$sum\" && test -n \"$mod\"\n  echo \"example.com/$m v1.0.0 $sum\" >> go.sum\n  echo \"example.com/$m v1.0.0/go.mod $mod\" >> go.sum\ndone\n")
+      .withExec(["sh", "-c", "set -e; cd /z; for m in rnutil@v1.0.0 rnfork@v1.0.0 rnstale@v1.1.0 rnstalefork@v1.0.0 rnolddep@v1.0.0; do n=${m%@*}; v=${m#*@}; p=/proxy/example.com/$n/@v; mkdir -p $p; zip -qr $p/$v.zip example.com/$m; cp example.com/$m/go.mod $p/$v.mod; printf '%s\\n' $v > $p/list; printf '{\"Version\":\"%s\"}' $v > $p/$v.info; done; cd /ws; export GOPROXY=file:///proxy GOSUMDB=off; go mod tidy; grep -q '^example.com/rnfork v1.0.0 ' go.sum; ! grep -q '^example.com/rnorig ' go.sum; sh /sums.sh rnstalefork rnolddep; echo 'example.com/rnstalegone v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' >> go.sum; rm -rf /proxy/example.com/rnolddep; go run . > /plain.txt"])
+    let base = image
+      .withDirectory("/proxy", made.directory("/proxy"))
+      .withEnvVariable("GOPROXY", "file:///proxy")
+      .withEnvVariable("GOSUMDB", "off")
+    let want = made.file("/plain.txt").contents
+    assert(want == "42 2 3\n", "the go command's binary printed: " + want)
+    let ws = made.directory("/ws").asWorkspace
+    let built = go(base: base).modules(ws).get(key: ".").packages(ws).get(key: ".").binary(ws)
+    let out = base.withFile("/usr/local/bin/rnapp", built).withExec(["rnapp"]).stdout
+    assert(out == want, "the binary printed: " + out)
+    # The go.mod names no replace, nor a module: the alternate one has them.
+    let alt = made.directory("/ws")
+      .withFile("alt.mod", made.file("/ws/go.mod"))
+      .withFile("alt.sum", made.file("/ws/go.sum"))
+      .withNewFile("go.mod", "module example.com/rnapp\n\ngo 1.25\n")
+      .asWorkspace
+    let builtAlt = go(base: base, buildFlags: ["-modfile=alt.mod"], includeExtraFiles: ["alt.mod", "alt.sum"]).modules(alt).get(key: ".").packages(alt).get(key: ".").binary(alt)
+    let outAlt = base.withFile("/usr/local/bin/rnapp", builtAlt).withExec(["rnapp"]).stdout
+    assert(outAlt == want, "the binary built with -modfile printed: " + outAlt)
+    null
+  }
+
+  """
   A cgo or assembly package in the source #includes files from elsewhere in
   it, which no plan line names: outside its module, of names no pattern
   covers, that the caller adds with includeExtraFiles, and in directories
