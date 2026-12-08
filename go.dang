@@ -2017,9 +2017,10 @@ type GoModule {
   directory, from its package's own run of the tests packages selects in it,
   naming the package when it fails.
 
-  Every check of the package makes the same run, which the engine runs once,
-  and evaluates nothing of the module's other packages but their
-  directories: what it costs doesn't grow with the module.
+  Every check of the package makes the same run, which the engine runs once.
+  It evaluates nothing of the module's other packages but their directories,
+  which it reads from the selection, so the engine requests it makes don't
+  grow with the module.
   """
   let runSelectedTest(
     inputs: GoTestInputs!,

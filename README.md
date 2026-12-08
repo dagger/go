@@ -175,8 +175,9 @@ Each selected test has its own check. A check runs its own package: that
 package's test binary, run once under `otelgotest -json`, with a report of its
 selected tests. Every check of a package builds the same commands, which the
 engine runs once and shares, and a check evaluates nothing of the module's
-other packages but which ones are selected, so what a check costs does not grow
-with its module. Separate modules use separate commands and their own
+other packages but which ones are selected, so the engine requests a check
+makes don't grow with its module; it only reads the other packages' directories
+from the selection. Separate modules use separate commands and their own
 toolchains.
 
 The package's run streams its JSON report through an indexer once. Each check
