@@ -935,7 +935,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg sharedImports", err))
 				}
 			}
-			return (*Gobuild).TestBinaries(&parent, ctx, base, image, from, source, headers, mountPath, workdir, pkgs, flags, downloads, sharedImports)
+			var only string
+			if inputArgs["only"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["only"]), &only)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg only", err))
+				}
+			}
+			return (*Gobuild).TestBinaries(&parent, ctx, base, image, from, source, headers, mountPath, workdir, pkgs, flags, downloads, sharedImports, only)
 		case "TestBinary":
 			var parent Gobuild
 			err = json.Unmarshal(parentJSON, &parent)

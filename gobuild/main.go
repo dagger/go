@@ -222,7 +222,8 @@ func (m *Gobuild) TestBinary(
 // another's dependency. It returns a directory with each binary in its
 // package's directory, relative to workdir, named as go test -c names it,
 // e.g. "a/a.test". A package with no test files for the target, whose files
-// build constraints leave out, has none, as go test builds it none.
+// build constraints leave out, has none, as go test builds it none. With
+// only, it holds that package's binary alone.
 func (m *Gobuild) TestBinaries(
 	ctx context.Context,
 	// The Go container to build in, as for Binary.
@@ -255,9 +256,17 @@ func (m *Gobuild) TestBinaries(
 	// own, as for Binary.
 	// +optional
 	sharedImports []string,
+	// One of pkgs, whose test binary alone is built: the same binary as the
+	// set's, from the same plan, which every caller with the same pkgs
+	// shares, but compiling only what it links, so it is ready when its own
+	// link is. Unlike TestBinary's set, a flag whose packages are those on
+	// go test's command line still applies to all of pkgs, as it does for
+	// the set.
+	// +optional
+	only string,
 ) (_ *dagger.Directory, rerr error) {
 	defer reportExec(&rerr)
-	return runTests(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, sharedImports)
+	return runTests(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, sharedImports, only)
 }
 
 // setMember builds pkg's test binary from the plan of set's, as TestBinary
@@ -283,18 +292,38 @@ func setMember(ctx context.Context, m *Gobuild, base *dagger.Container, image st
 	return nil, fmt.Errorf("go test package %s: no test files for the target among its set's", pkg)
 }
 
-// runTests builds pkgs' test binaries from one plan, as TestBinaries does.
-func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string) (*dagger.Directory, error) {
+// runTests builds pkgs' test binaries from one plan, or with only, that
+// package's alone, as TestBinaries does.
+func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string, only string) (*dagger.Directory, error) {
+	if only != "" && !slices.Contains(pkgs, only) {
+		return nil, fmt.Errorf("go test package %s is not among the set's packages", only)
+	}
 	out := core.NewDirectory()
 	t, err := planTestSet(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, shared)
 	if err != nil || t == nil {
 		return out, err
 	}
-	results, err := t.walk(ctx, nil)
+	members := make([]int, len(t.links))
+	for i := range members {
+		members[i] = i
+	}
+	var keep map[string]bool
+	if only != "" {
+		// As setMember finds it. A package with no test files for the
+		// target has no link, and so no binary.
+		i := slices.Index(t.dirs, path.Join(mountPath, workdir, only))
+		if i < 0 {
+			return out, nil
+		}
+		members = []int{i}
+		keep = closure(t.blocks, t.links[i])
+	}
+	results, err := t.walk(ctx, keep)
 	if err != nil {
 		return nil, err
 	}
-	for i, id := range t.links {
+	for _, i := range members {
+		id := t.links[i]
 		rel := "."
 		if t.dirs[i] != t.cwd {
 			rel = strings.TrimPrefix(t.dirs[i], t.cwd+"/")
