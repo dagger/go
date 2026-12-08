@@ -253,7 +253,7 @@ type Gomod {
     # No cache volumes: the scan is an ordinary result, which another engine
     # can pull from the remote cache.
     container
-      .from(goImage(scannerVersion))
+      .from(toolImage)
       # The same download retry as withGoCaches.
       .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
       .withoutEntrypoint
@@ -279,7 +279,7 @@ type Gomod {
   """
   includesHelperBinaryFrom(source: Directory!, platform: String!): File! {
     let target = platform.split("/")
-    container.from(goImage(scannerVersion))
+    container.from(toolImage)
       # The same download retry as withGoCaches.
       .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
@@ -397,7 +397,7 @@ type Gomod {
   }
 
   let toolBinary(source: Directory!, pkg: String!, goarch: String!): File! {
-    container.from(goImage(scannerVersion))
+    container.from(toolImage)
       .withEnvVariable("CGO_ENABLED", "0")
       .withEnvVariable("GOOS", "linux")
       .withEnvVariable("GOARCH", goarch)
@@ -633,19 +633,22 @@ type Gomod {
   defaultGoVersion: String! { scannerVersion }
 
   """
-  The image goContainer starts from for a Go version. The version this
-  module's tools build with is named by digest, so a container from it
-  needs no registry lookup and is the same in every session. This is the
-  only definition of that image: go builds gobuild's own tool in it too,
-  so the tools of this workspace and gobuild's share one Go image.
+  The image goContainer starts from for a Go version: its tag, so a series
+  is its newest patch.
   """
   goImage(version: String!): String! {
-    if (version == scannerVersion) {
-      "golang:" + version + "-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
-    } else {
-      "golang:" + version + "-alpine"
-    }
+    "golang:" + version + "-alpine"
   }
+
+  """
+  The image this module's tools are built and run in: scannerVersion's Go,
+  named by digest, so a container from it needs no registry lookup and is
+  the same in every session. This is the only definition of that image: go
+  builds gobuild's own tool in it too, so the tools of this workspace and
+  gobuild's share one Go image. A module never runs in it: its go directive
+  can ask for a newer patch than the digest holds.
+  """
+  toolImage: String! = "golang:1.27-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
 
   """
   A Go image of scannerVersion with the version control commands a module's
@@ -723,7 +726,7 @@ type Gomod {
   pinned to an older Go still gets the tool, and so the build happens once for
   the whole workspace instead of once per module.
   """
-  toolBuilder: Container! { goContainer(scannerVersion) }
+  toolBuilder: Container! { withGoCaches(container.from(toolImage).withoutEntrypoint) }
 
   """
   Every Dagger module config file in the workspace, at its workspace path.

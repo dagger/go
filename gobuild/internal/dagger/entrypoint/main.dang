@@ -192,7 +192,7 @@ type Entrypoint implements ModuleEntrypoint {
         .withConstructor(
           function("", typeDef.withObject("Gobuild"))
             .withSourceMap(sourceMap("main.go", 39, 1))
-            .withArg("toolImage", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The image the build's own steps that run gohdr alone run in. It is the\nimage of the Go version gomod's tools build with (Gomod.goImage of its\nscannerVersion), pinned by digest there, so a build pulls one Go\nimage, which an engine image can ship.", sourceMap: sourceMap("main.go", 44, 2))
+            .withArg("toolImage", typeDef.withKind(TypeDefKind.STRING_KIND), description: "The image the build's own steps that run gohdr alone run in. It is the\nimage gomod's tools build with (Gomod.toolImage), pinned by digest\nthere, so a build pulls one Go image, which an engine image can\nship.", sourceMap: sourceMap("main.go", 44, 2))
             .withArg("gohdr", typeDef.withObject("Directory"), description: "gohdr, the build's own tool, which every plan, download and link that\nneeds it mounts, for every machine an engine runs on (Gomod.gohdr).\nThe caller builds it, so its build can start before this module's\nown.", sourceMap: sourceMap("main.go", 49, 2))
             .withArg("vcsImage", typeDef.withKind(TypeDefKind.STRING_KIND), description: "A Go image with the version control commands a module's origin may\nneed, git among them, pinned by digest (Gomod.vcsImage). A public\nmodule's download that falls back to its origin and finds no such\ncommand runs again in it (downloader.fetch). Empty, it doesn't.", sourceMap: sourceMap("main.go", 54, 2))
         ),
