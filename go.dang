@@ -1006,26 +1006,11 @@ type GoModule {
   let selectGenerate(ws: Workspace!, dirs: [String!]!): [String!]! {
     let included = generatePatterns.filter { p => p.hasPrefix("!") == false }
     let excluded = generatePatterns.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
-    let includeDirs = matchingGenerateDirectories(ws, included)
-    let excludeDirs = matchingGenerateDirectories(ws, excluded)
+    let includeDirs = lib.goFileDirectories(ws, included)
+    let excludeDirs = lib.goFileDirectories(ws, excluded)
     dirs.filter { dir =>
       (included.length == 0 or includeDirs.any { match => match == dir })
         and excludeDirs.any { match => match == dir } == false
-    }
-  }
-
-  # Match direct Go files to include the workspace root and avoid treating a
-  # literal directory as recursive. Glob syntax is entirely Dagger's.
-  let matchingGenerateDirectories(ws: Workspace!, patterns: [String!]!): [String!]! {
-    let empty: [String!]! = []
-    patterns.reduce(empty) { dirs, pattern =>
-      dirs + ws
-        .glob(pattern.trimSuffix("/") + "/*.go")
-        .filter { file => file.hasSuffix("/") == false }
-        .map { file =>
-          let dir = file.split("/").dropLast(1).join("/")
-          if (dir == "") { "." } else { dir }
-        }
     }
   }
 
