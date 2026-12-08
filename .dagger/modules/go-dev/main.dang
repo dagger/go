@@ -452,6 +452,21 @@ type GoDev {
       .stdout
     assert(fromBatch == "stamped\n", "buildFlags did not reach the batch build: " + fromBatch)
 
+    # -v, from buildFlags or from GOFLAGS, makes go build -n print the name of
+    # each package into the plan the build replays. It changes nothing built.
+    let verbose = [
+      go(version: "1.27.3", buildFlags: ["-v"]),
+      go(version: "1.27.3", goflags: "-v"),
+    ]
+    verbose.map { tool =>
+      let said = mod
+        .base(caller)
+        .withFile("/usr/local/bin/hello", tool.modules(caller).get(key: ".").packages(caller).get(key: "cmd/hello").binary(caller))
+        .withExec(["hello"])
+        .stdout
+      assert(said == "hello\n", "a build with -v printed: " + said)
+    }
+
     # Every platform Go supports is a key. Naming none builds for the engine's
     # platform alone; naming some builds exactly those, cross-compiled.
     let platforms = packages.get(key: "cmd/hello").platforms

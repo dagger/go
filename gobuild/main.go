@@ -643,7 +643,9 @@ func archiveWalk(ctx context.Context, m *Gobuild, base *dagger.Container, image 
 	if len(packages) == 0 {
 		packages = []string{"./..."}
 	}
-	goCmd := shJoin(append(append(listCmd, flags...), packages...)) + " > /gobuild/list.json"
+	// -v=false last: go list -n, like go build -n, prints each package's name
+	// into the plan under -v, from flags or GOFLAGS (see plan).
+	goCmd := shJoin(append(append(append(listCmd, flags...), "-v=false"), packages...)) + " > /gobuild/list.json"
 	p, err := b.planWith(ctx, headers, goCmd, writeManifest)
 	if err != nil {
 		return nil, err
@@ -1511,6 +1513,12 @@ func (b *build) plan(ctx context.Context, headers *dagger.File, flags []string, 
 		cmd = []string{"go", "test", "-c", "-n"}
 	}
 	cmd = append(cmd, flags...)
+	if !test {
+		// go build -v prints each package's name into the plan, after its
+		// header, which replays as a command. Last, it also overrules a -v
+		// in flags and in GOFLAGS; go test -c -n prints no names.
+		cmd = append(cmd, "-v=false")
+	}
 	cmd = append(cmd, "-o", planOut+"/out", pkg)
 	p, err := b.planWith(ctx, headers, shJoin(cmd), nil)
 	if err != nil {

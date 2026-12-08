@@ -228,7 +228,9 @@ every main package in the modules under `vendor`.
 `buildFlags` are passed to `go build` as separate arguments, after `goflags`
 has applied through `GOFLAGS`, so a value may contain spaces:
 `["-trimpath", "-ldflags=-s -w -X main.version=dev"]`. Tests and `go generate`
-never see them. Every package in every module gets the same flags.
+never see them. Every package in every module gets the same flags. `-v`, here
+or in `GOFLAGS`, is accepted and builds the same: its package names are not
+printed.
 
 #### Platforms
 
