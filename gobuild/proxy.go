@@ -49,7 +49,9 @@ func (m *Gobuild) ModuleProxy(
 	defer reportExec(&rerr)
 	var err error
 	if image != "" {
-		from = core.NewContainer().From(image)
+		if from, err = fromDigest(ctx, image); err != nil {
+			return nil, err
+		}
 	}
 	if from == nil {
 		return nil, errors.New("module proxy: no image or container to download in")

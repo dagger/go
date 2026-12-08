@@ -1105,7 +1105,9 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, pkgDirs []string, tests bool, mountPath, cwd string, flags []string, pack bool) (*build, error) {
 	var err error
 	if image != "" {
-		from = core.NewContainer().From(image)
+		if from, err = fromDigest(ctx, image); err != nil {
+			return nil, err
+		}
 	}
 	// The caller's own container downloads a private module, with its
 	// credentials; a public one downloads in the toolchain alone, with the
@@ -1442,6 +1444,17 @@ func weighSource(blocks map[string]*block, weights map[string]int64, sizes map[s
 		}
 		weights[id] = max(weights[id], w)
 	}
+}
+
+// fromDigest is a container from the digest image names now. A from of a
+// tag is keyed by its session, so a step started there is one an engine
+// that imports this engine's results does not find; a digest's is.
+func fromDigest(ctx context.Context, image string) (*dagger.Container, error) {
+	ref, err := core.NewContainer().From(image).ImageRef(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return core.NewContainer().From(ref), nil
 }
 
 // canonical is from with ctr's environment and nothing else of ctr's.
