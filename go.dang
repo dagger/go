@@ -1628,45 +1628,13 @@ type GoModule {
     }.container.withWorkdir(mountPath + "/" + path)
   }
 
-  """
-  The otelgotest binary the tests are run with, when the container does not
-  already carry one: otel-go's own, at the commit testRunnerCommit names,
-  built by this module's per-package build from otel-go's source.
+  # The otelgotest binary the tests are run with, when the container does
+  # not already carry one, and the helper that turns each package's go test
+  # -json report into one result per selected test: each one call of
+  # gomod's, shared by every test of every module.
+  let testRunner: File! { gomod.otelgotest(platform: gomod.hostPlatform) }
 
-  Built with the Go version the library's tools build with rather than the
-  module's own, so a module pinned to an older toolchain still gets it, and
-  so the build happens once for the whole workspace instead of once per
-  module.
-  """
-  let testRunner: File! {
-    let source = git("https://github.com/dagger/otel-go").commit(testRunnerCommit).tree.asWorkspace
-    toolBuild(source, ".", "cmd/otelgotest")
-  }
-
-  # The otel-go commit otelgotest is built from: one with its prebuilt mode,
-  # which runs a test binary as go test -json runs one. otel-go main after
-  # v1.47.0, whose tag predates the semconv v1.43.0 fix.
-  let testRunnerCommit: String! = "e79f0e10530fd3b464640e2fb2036ca19d9c4382"
-
-  """
-  The helper that turns each package's go test -json report into one result
-  per selected test, built by this module's per-package build from the
-  library's source.
-  """
-  let testReportIndexer: File! {
-    let source = currentModule.source.directory("gomod/helpers/go-test-report").asWorkspace
-    toolBuild(source, ".", ".")
-  }
-
-  # One main package of a tool's own source, a workspace holding its Go
-  # module at root, for the engine's platform. Its settings are this
-  # module's defaults and its Go is the library's, whatever the module under
-  # test sets: the tool is the same for every module.
-  let toolBuild(source: Workspace!, root: String!, pkg: String!): File! {
-    Go(base: container.from(gomod.toolImage))
-      .goModuleAt(root, "/src")
-      .binaryFile(source, gomod.hostPlatform, pkg)
-  }
+  let testReportHelper: File! { gomod.goTestReport(platform: gomod.hostPlatform) }
 
   # Form source views during input preparation, without setting up tools.
   let testInputs(ws: Workspace!): GoTestInputs! {
@@ -1772,8 +1740,10 @@ type GoModule {
   # have test files for the engine's platform, from one plan of them all, in
   # a directory relative to the module, each at <dir>/<name>.test as go test
   # -c names it. As go test, it builds with the containers' GOFLAGS and
-  # without the build setting's flags, which are go build's.
-  let testBinarySet(inputs: GoTestInputs!, dirs: [String!]!): Directory! {
+  # without the build setting's flags, which are go build's. With only, one
+  # of dirs, it holds that package's binary alone, from the same plan: it is
+  # ready once that binary links.
+  let testBinarySet(inputs: GoTestInputs!, dirs: [String!]!, only: String = null): Directory! {
     # Only what the binaries' build reads of the source (Gobuild.scope), so
     # an edit of any other file leaves the build cached.
     let read = builder.scope(
@@ -1798,6 +1768,8 @@ type GoModule {
       workdir: path,
       pkgs: dirs.map { dir => packageArg(dir) },
       downloads: tool.downloads,
+      sharedImports: tool.sharedImports,
+      only: if (only == null) { null } else { packageArg(only!) },
     )
   }
 
@@ -2041,47 +2013,97 @@ type GoModule {
   }
 
   """
-  One report per package for every selected test in this Go module, each
-  from its package's test binary.
+  Run the selected test name of the package at dir, a module-relative
+  directory, from its package's own run of the tests packages selects in it,
+  naming the package when it fails.
+
+  Every check of the package makes the same run, which the engine runs once,
+  and evaluates nothing of the module's other packages but their
+  directories: what it costs doesn't grow with the module.
   """
-  let runTests(inputs: GoTestInputs!, packages: GoPackages!): GoTestResults! {
-    let moduleImportPath = inputs.importPath
-    let discovered = packages
-      .entries
-      .filter { entry => packages.paths.contains(entry.directory) }
-      .map { entry =>
-        let dir = relativeDir(entry.directory)
-        GoTestSelection(
-          names: entry.tests.names,
-          directory: dir,
-          pkg: moduleImportPath + (if (dir == ".") { "" } else { "/" + dir }),
-          narrowed: entry.tests.narrowed,
-        )
-      }
-    let selected = discovered.filter { tests => tests.names.length > 0 }
-    if (selected.length == 0) { raise "no tests selected in module " + path }
-    let empty: [String!]! = []
-    let narrowed = discovered.any { tests => tests.narrowed }
+  let runSelectedTest(
+    inputs: GoTestInputs!,
+    packages: GoPackages!,
+    dir: String!,
+    name: String!,
+  ): Void {
     # Only packages holding selected tests run: the module's other packages
     # failing would otherwise fail every check.
-    let binaries = testBinaries(inputs, selected.map { tests => tests.directory }) {
-      directory.withFile("otelgotest", testRunner).withFile("go-test-report", testReportIndexer)
+    let selected = packages.entries.filter { entry =>
+      packages.paths.contains(entry.directory) and entry.tests.names.length > 0
     }
-    let env = testEnvFrom(inputs)
-    # Every check of the module evaluates this, so the names are only
-    # gathered and sorted for the narrowed run that needs them. As go test
-    # was given one pattern for every package, each package gets it.
-    let run = if (narrowed) {
-      let names = tool.sorted(selected.reduce(empty) { all, tests => all + tests.names }.uniq)
-      ["-test.run=^(" + names.join("|") + ")$"]
-    } else { empty }
-    let results = selected.reduce(directory) { out, tests =>
-      # Numeric ranks, as GoTestResults.assertPassed reads them.
-      let index = selected.filter { other => other.pkg < tests.pkg }.length
-      let binary = binaries.filter { b => b.directory == tests.directory }[0]!
-      out.withDirectory(`${index}`, packageResults(env, inputs, binary, tests, run))
+    let own = selected.filter { entry => relativeDir(entry.directory) == dir }
+    if (own.length == 0) { raise "Go package is outside the test selection: " + packagePath(dir) }
+    let tests = own[0]!.tests
+    if (tests.names.contains(name) == false) { raise "Go test is outside the selection: " + name }
+    let selection = GoTestSelection(
+      names: tests.names,
+      directory: dir,
+      pkg: inputs.importPath + (if (dir == ".") { "" } else { "/" + dir }),
+      narrowed: tests.narrowed,
+    )
+    # The package's selected tests, as go test of the package alone is given
+    # them; with none selected out, the whole package, as GoTests.test runs
+    # it.
+    let run = if (selection.narrowed) {
+      ["-test.run=^(" + tool.sorted(selection.names).join("|") + ")$"]
+    } else {
+      []
     }
-    GoTestResults(results: results, selections: selected)
+    let binary = selectedTestBinary(
+      inputs,
+      selected.map { entry => relativeDir(entry.directory) },
+      dir,
+    )
+    let results = packageResults(
+      testEnvFrom(inputs),
+      inputs,
+      binary,
+      selection,
+      run,
+    )
+    # Numeric ranks avoid filename limits and collisions for Go identifiers.
+    let failure = results.file(`${selection.names.filter { other => other < name }.length}`).contents
+    if (failure != "") { raise "Go tests in " + packagePath(dir) + ": " + failure }
+    null
+  }
+
+  # The test binary of the package at dir, one of dirs, planned with dirs' as
+  # testBinaries plans them, but built alone: it is ready when its own link
+  # is, not when every one of dirs' is. When that fails, as when another of
+  # dirs can't load, or for gccgo, it is built as testBinaries builds it
+  # then. The tools the tests run with build at the same time, as there.
+  let selectedTestBinary(inputs: GoTestInputs!, dirs: [String!]!, dir: String!): GoTestBinary! {
+    let name = testBinaryName(inputs.importPath, dir)
+    let at = if (dir == ".") { name } else { dir + "/" + name }
+    let built = {{
+      tools: directory.withFile("otelgotest", testRunner).withFile(
+        "go-test-report",
+        testReportHelper,
+      ).sync,
+      member: if (testGccgo(inputs)) { null } else {
+        {
+          testBinarySet(inputs, dirs, only: dir).sync
+        } rescue {
+          err: Error => null
+        }
+      }
+    }}
+    let member = built.member
+    if (member != null) {
+      GoTestBinary(directory: dir, name: name, file: if (member!.exists(at)) {
+        member!.file(at)
+      } else { null })
+    } else {
+      {
+        let one = testBinaryOne(inputs, dir).sync
+        GoTestBinary(directory: dir, name: name, file: if (one.exists(at)) {
+          one.file(at)
+        } else { null })
+      } rescue {
+        err: Error => GoTestBinary(directory: dir, name: name, failure: err.message)
+      }
+    }
   }
 
   # One package's results for its selected tests, one file per test by its
@@ -2130,7 +2152,7 @@ type GoModule {
       # above retains the custom base's configured user.
       executed
         .withUser("0:0")
-        .withFile("/usr/local/bin/go-test-report", testReportIndexer)
+        .withFile("/usr/local/bin/go-test-report", testReportHelper)
         .withNewFile("/go-test-selection.json", selection)
         .withExec([
           "/usr/local/bin/go-test-report",
@@ -2734,11 +2756,7 @@ type GoTest {
   Run go tests
   """
   test(selection: GoPackages!): Void @check {
-    module.runTests(inputs, selection).assertPassed(
-      directory,
-      module.packagePath(directory),
-      name,
-    )
+    module.runSelectedTest(inputs, selection, directory, name)
   }
 }
 
@@ -2783,30 +2801,8 @@ type GoGeneration {
   let value: String!
 }
 
-# The shared indexer keeps each result small, regardless of total report size.
-type GoTestResults {
-  let results: Directory!
-  let selections: [GoTestSelection!]!
-
-  # directory is the package's module-relative directory, as the selections
-  # hold it, and packagePath its workspace path, for messages. Matching on the
-  # directory rather than the import path spares the check its own lookup of
-  # the module's import path, which runTests has already made.
-  let assertPassed(directory: String!, packagePath: String!, name: String!): Void {
-    let selected = selections.filter { tests => tests.directory == directory }
-    if (selected.length == 0) { raise "Go package is outside the test selection: " + packagePath }
-    if (selected[0]!.names.contains(name) == false) { raise "Go test is outside the selection: " + name }
-    let pkg = selected[0]!.pkg
-    # Numeric ranks avoid filename limits and collisions for Go identifiers.
-    let packageIndex = selections.filter { tests => tests.pkg < pkg }.length
-    let testIndex = selected[0]!.names.filter { test => test < name }.length
-    let failure = results.file(`${packageIndex}` + "/" + `${testIndex}`).contents
-    if (failure != "") { raise "Go tests in " + packagePath + ": " + failure }
-    null
-  }
-}
-
-# The helper's immutable copy of the filtered collection keys.
+# A package's selected tests, as the engine's filtered collection gives them,
+# which its run and its report read.
 type GoTestSelection {
   let names: [String!]!
   let directory: String!

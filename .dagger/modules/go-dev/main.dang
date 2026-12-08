@@ -3554,6 +3554,19 @@ type GoDev {
     selectedCheck(ws, selectionFixture, selectionArgs("renamed"), passed: 8, alias: "renamed")
   }
 
+  # Each package runs its own selected tests, as go test of that package
+  # alone would: one with none selected out runs whole, with no -run
+  # pattern, and one with tests selected out gets a pattern of its own
+  # selected tests, not of the module's other packages'.
+  selectedRunPatternCheck(ws: Workspace!): Void @check {
+    let runFlag = "import (\"flag\"; \"testing\")\nfunc runPattern(t *testing.T, want string) { if got := flag.Lookup(\"test.run\").Value.String(); got != want { t.Fatalf(\"-test.run is %q, want %q\", got, want) } }\n"
+    let fixture = directory
+      .withNewFile("m/go.mod", "module example.com/m\n\ngo 1.26.1\n")
+      .withNewFile("m/whole/whole_test.go", "package whole\n" + runFlag + "func TestFoo(t *testing.T) { runPattern(t, \"\") }\nfunc TestBar(t *testing.T) {}\n")
+      .withNewFile("m/narrowed/narrowed_test.go", "package narrowed\n" + runFlag + "func TestFoo(t *testing.T) { runPattern(t, \"^(TestFoo)$\") }\nfunc TestOther(t *testing.T) { t.Fatal(\"excluded test ran\") }\n")
+    selectedCheck(ws, fixture, ["--go-test=TestFoo", "--go-test=TestBar"], passed: 3)
+  }
+
   selectedEmptyPackageCheck(ws: Workspace!): Void @check {
     let fixture = selectionFixture
       .withNewFile("m1/p2/tests_test.go", "package p2\nimport \"testing\"\nfunc TestUnselected(t *testing.T) {}\n")

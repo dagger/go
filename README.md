@@ -171,21 +171,27 @@ narrow it.
 
 #### Tests
 
-Each selected test has its own check. All checks in a Go module call the same
-helper, which runs one `otelgotest -json` command and returns a shared report.
-The engine deduplicates identical container operations. Separate modules use
-separate commands and their own toolchains.
+Each selected test has its own check. A check runs its own package: that
+package's test binary, run once under `otelgotest -json`, with a report of its
+selected tests. Every check of a package builds the same commands, which the
+engine runs once and shares, and a check evaluates nothing of the module's
+other packages but which ones are selected, so what a check costs does not grow
+with its module. Separate modules use separate commands and their own
+toolchains.
 
-The shared run streams its JSON report through an indexer once. Each check reads
-one bounded result file, so total report size is independent of `File.contents`
-limits. Failure messages retain the last 32 KiB of each diagnostic stream and
-mark truncated output; the full report remains in the shared execution container.
+The package's run streams its JSON report through an indexer once. Each check
+reads one bounded result file, so total report size is independent of
+`File.contents` limits. Failure messages retain the last 32 KiB of each
+diagnostic stream and mark truncated output; the full report remains in the
+package's execution container.
 
-The helper reads the filtered package and test collections. The command names
-only the packages that hold a selected test, so the module's other packages do
-not run. A partial selection adds an anchored `-run` pattern; with no keys
-removed there is none. A test name in two packages selects both; `--go-package`
-narrows that selection.
+The checks read the filtered package and test collections. Only the packages
+that hold a selected test build and run, so the module's other packages do
+not. Their test binaries are planned together, as `go test` plans the packages
+on its command line, and each package's tests start once its own binary links.
+A package with tests selected out gets an anchored `-run` pattern of its own
+selected tests; a package with none selected out runs whole. A test name in
+two packages selects both; `--go-package` narrows that selection.
 
 A failed test fails its own check. A package that fails to build fails its selected
 tests. Failed `TestMain` setup or teardown and failures from undiscovered tests
@@ -194,8 +200,8 @@ fails, saying so: one in a package that passed without it, one after the
 failure that stopped its package, as `-failfast` does, or one in a package
 `-failfast` never started after another failed. Test failure messages
 include subtest output. Otherwise, passing tests in other packages still pass.
-Logs and test spans belong to the check that starts the shared command; other
-checks share its result.
+Logs and test spans belong to the check that starts its package's run; the
+package's other checks share its result.
 
 `GoTests.test` remains a manual package helper, without a check marker. It does
 not replace individual checks. There is no `.batch` namespace.
