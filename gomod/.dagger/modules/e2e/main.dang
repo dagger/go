@@ -26,7 +26,8 @@ type E2e {
   """
   moduleTypesCheck: Void @check {
     let version = gomod.defaultGoVersion
-    assert(gomod.goImage(version) == "golang:" + version + "-alpine", "a module's Go image is not its version's tag: " + gomod.goImage(version))
+    assert(gomod.goImage(version) == gomod.toolImage, "the default version's Go image is not the tools' digest: " + gomod.goImage(version))
+    assert(gomod.goImage("1.26") == "golang:1.26-alpine", "another version's Go image is not its tag: " + gomod.goImage("1.26"))
     let mod = gomod.at(embedPath)
     assert(mod.path == embedPath, "the library did not return a module")
     assert(mod.selected([embedPath]), "the returned module lost its selection API")
@@ -467,6 +468,26 @@ type E2e {
       .withExec(["sh", "-c", "set -e; git --version; hg --version >/dev/null; svn --version --quiet >/dev/null; go env GOVERSION"])
       .stdout
     assert(out.contains("go" + gomod.scannerVersion + "."), "vcsImage is not Go " + gomod.scannerVersion + ": " + out)
+    null
+  }
+
+  """
+  A go directive newer than the pinned image's patch keeps that patch: the
+  image sets GOTOOLCHAIN=local, so an older Go refuses the module.
+  """
+  goPatchVersionCheck: Void @check {
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/newer\n\ngo 1.27.999\n")
+      .withNewFile("newer.go", "package newer\n")
+      .asWorkspace
+    let newer = gomod.at(".").goVersion(ws)
+    assert(newer == "1.27.999", "the go directive's patch was lost: " + (newer ?? "<null>"))
+    assert(
+      ["1.27", "1.27.1", "1.27.3", "1.26.5", "1.28"].map { v => gomod.toolchainVersion(v) } == ["1.27", "1.27", "1.27", "1.26", "1.28"],
+      "a directive the pinned image or a series tag satisfies left it",
+    )
+    let pinned = container.from(gomod.toolImage).withExec(["go", "env", "GOVERSION"]).stdout.trimSpace
+    assert(pinned == "go" + gomod.scannerPatchVersion, "the pinned image is not scannerPatchVersion: " + pinned)
     null
   }
 

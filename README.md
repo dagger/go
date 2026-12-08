@@ -409,12 +409,17 @@ version that suits the whole workspace.
 | | |
 | --- | --- |
 | `go 1.26.1` in a module | `golang:1.26-alpine` — the minor series, always its newest patch |
+| `go 1.27.0` to `go 1.27.3` | the pinned `golang:1.27-alpine` digest, which is Go 1.27.3 |
+| `go 1.27.4` in a module | `golang:1.27.4-alpine` — newer than the pinned digest, so the exact patch |
 | `goVersion: "1.26.1"` | `golang:1.26.1-alpine` — set explicitly, used as written |
 | no `go` directive | `gomod`'s `default-go-version` |
 
-The series rather than the exact patch, because a `go` directive is a minimum
-and a `go.mod` bumped to a patch with no image yet would otherwise stop the
-module being checked at all. The root reports `null` for `version`/`goVersion`,
+Outside the pinned series, the series rather than the exact patch, because a
+`go` directive is a minimum and a `go.mod` bumped to a patch with no image yet
+would otherwise stop the module being checked at all. In the pinned series, a
+directive the digest satisfies keeps it, so those modules share one image; a
+newer one gets its exact patch, because the image sets `GOTOOLCHAIN=local` and
+an older Go refuses the module. The root reports `null` for `version`/`goVersion`,
 since the answer varies per module; ask a module what it resolved to.
 
 **A tool is never built in an older module's container.** golangci-lint's

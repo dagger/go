@@ -578,8 +578,7 @@ func TestScanListsOnlyRealGoModules(t *testing.T) {
 }
 
 // The Go version a module's commands run under comes from its own go directive,
-// truncated to the minor series: a directive is a minimum, and the series tag
-// is always its newest published patch.
+// as written: the caller decides which image satisfies it.
 func TestModuleGoVersion(t *testing.T) {
 	root := writeTree(t, map[string]string{
 		"minor/go.mod": "module example.com/minor\n\ngo 1.25\n",
@@ -598,8 +597,8 @@ func TestModuleGoVersion(t *testing.T) {
 	}
 	for module, want := range map[string]string{
 		"minor":     "1.25",
-		"patch":     "1.26",
-		"toolchain": "1.26",
+		"patch":     "1.26.1",
+		"toolchain": "1.26.0",
 		"none":      "",
 	} {
 		if got := index.goVersion(module); got != want {
@@ -612,7 +611,7 @@ func TestModuleGoVersion(t *testing.T) {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(output, "patch.goversion"))
-	if err != nil || string(data) != "1.26" {
+	if err != nil || string(data) != "1.26.1" {
 		t.Fatalf("patch.goversion: %q, %v", data, err)
 	}
 	// A module that declares none records nothing, so the caller supplies its
