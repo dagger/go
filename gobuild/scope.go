@@ -248,7 +248,7 @@ func scopeInclude(dirs []string, marks map[string][]string, natives, testDirs []
 	for _, d := range testDirs {
 		testNamed[path.Dir(d)] = true
 	}
-	include = []string{"**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/vendor/modules.txt"}
+	include = []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt"}
 	for _, d := range slices.Sorted(maps.Keys(read)) {
 		if slices.Contains(marks[d], "cgo") || slices.Contains(marks[d], "link") {
 			return nil, nil, false

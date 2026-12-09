@@ -1188,6 +1188,11 @@ type GoDev {
   have to read the go.work and each used module's go.mod, which the source
   holds too, other's among them, a module nothing imports. Each test runs
   through the path a check takes, which fails a test that didn't run.
+
+  A second workspace is in nested, below the root and with a go.work of its
+  own that the root's doesn't use: the scan's input, the module downloads and
+  the build's scope read a go.work at any depth, and the go command reads the
+  nearest one.
   """
   testWorkspaceCheck: Void @check {
     let dep = directory
@@ -1205,14 +1210,20 @@ type GoDev {
       .withNewFile("util/util.go", "package util\n\n// Base is a number.\nconst Base = 40\n")
       .withNewFile("other/go.mod", "module example.com/other\n\ngo 1.27\n")
       .withNewFile("other/other.go", "package other\n\n// Other is unrelated.\nconst Other = 1\n")
+      .withNewFile("nested/go.work", "go 1.27\n\nuse (\n\t./napp\n\t./nlib\n)\n")
+      .withNewFile("nested/napp/go.mod", "module example.com/napp\n\ngo 1.27\n")
+      .withNewFile("nested/napp/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/nlib\"\n)\n\nfunc main() { fmt.Println(nlib.Answer()) }\n")
+      .withNewFile("nested/napp/main_test.go", "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/nlib\"\n)\n\nfunc TestNapp(t *testing.T) {\n\tif nlib.Answer() != 42 {\n\t\tt.Fatal(nlib.Answer())\n\t}\n}\n")
+      .withNewFile("nested/nlib/go.mod", "module example.com/nlib\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n")
+      .withNewFile("nested/nlib/lib.go", "package nlib\n\nimport \"example.com/dep\"\n\n// Answer is dep's and a base.\nfunc Answer() int { return 40 + dep.Value }\n")
     # The proxy serves dep as go mod download fetches it, and lib's go.sum is
     # written from it, in a copy: go mod tidy can't resolve what lib imports
-    # of util, which only the go.work gives it.
+    # of util, which only the go.work gives it. nlib's is the same.
     let made = container.from("golang:1.27.3-alpine")
       .withExec(["apk", "add", "--no-cache", "zip"])
       .withDirectory("/z/example.com/dep@v1.0.0", dep)
       .withDirectory("/ws", tree)
-      .withExec(["sh", "-c", "set -e; cd /z; p=/proxy/example.com/dep/@v; mkdir -p $p; zip -qr $p/v1.0.0.zip example.com/dep@v1.0.0; cp example.com/dep@v1.0.0/go.mod $p/v1.0.0.mod; printf 'v1.0.0\\n' > $p/list; printf '{\"Version\":\"v1.0.0\"}' > $p/v1.0.0.info; mkdir /tidy; cp /ws/lib/go.mod /tidy/; printf 'package lib\\n\\nimport _ \"example.com/dep\"\\n' > /tidy/lib.go; cd /tidy; GOWORK=off GOPROXY=file:///proxy GOSUMDB=off go mod tidy; cp go.sum /ws/lib/go.sum"])
+      .withExec(["sh", "-c", "set -e; cd /z; p=/proxy/example.com/dep/@v; mkdir -p $p; zip -qr $p/v1.0.0.zip example.com/dep@v1.0.0; cp example.com/dep@v1.0.0/go.mod $p/v1.0.0.mod; printf 'v1.0.0\\n' > $p/list; printf '{\"Version\":\"v1.0.0\"}' > $p/v1.0.0.info; mkdir /tidy; cp /ws/lib/go.mod /tidy/; printf 'package lib\\n\\nimport _ \"example.com/dep\"\\n' > /tidy/lib.go; cd /tidy; GOWORK=off GOPROXY=file:///proxy GOSUMDB=off go mod tidy; cp go.sum /ws/lib/go.sum; cp go.sum /ws/nested/nlib/go.sum"])
     let source = made.directory("/ws")
     let image = container.from("golang:1.27.3-alpine")
       .withDirectory("/proxy", made.directory("/proxy"))
@@ -1222,8 +1233,8 @@ type GoDev {
     let plain = image
       .withDirectory("/src", source)
       .withWorkdir("/src")
-      .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test -v ./app ./lib"])
-    assert(plain.stdout.contains("42\n") and plain.stdout.contains("--- PASS: TestApp") and plain.stdout.contains("--- PASS: TestLib"), "plain go printed: " + plain.stdout)
+      .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test -v ./app ./lib; cd nested; go build -o /tmp/napp ./napp && /tmp/napp; go test -v ./napp ./nlib"])
+    assert(plain.stdout.contains("42\n") and plain.stdout.contains("--- PASS: TestApp") and plain.stdout.contains("--- PASS: TestLib") and plain.stdout.contains("--- PASS: TestNapp"), "plain go printed: " + plain.stdout)
     let ws = source.asWorkspace
     let tool = go(base: image)
     let built = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
@@ -1237,6 +1248,14 @@ type GoDev {
     let libSelection = tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"])
     assert(libTests.keys.contains("TestLib"), "the tests of lib weren't all discovered: " + libTests.keys.join(", "))
     run(libTests.get(key: "TestLib").test(selection: libSelection))
+    # The workspace below the root: its go.work is the nearest to its modules.
+    let nbuilt = tool.modules(ws).get(key: "nested/napp").packages(ws).get(key: "nested/napp").binary(ws)
+    let nout = image.withFile("/usr/local/bin/napp", nbuilt).withExec(["napp"]).stdout
+    assert(nout == "42\n", "the binary built from the workspace below the root printed: " + nout)
+    let nappTests = tool.modules(ws).get(key: "nested/napp").packages(ws).get(key: "nested/napp").tests
+    let nappSelection = tool.module(ws, "nested/napp", findUp: false).packages(ws).subset(keys: ["nested/napp"])
+    assert(nappTests.keys.contains("TestNapp"), "the tests of napp weren't all discovered: " + nappTests.keys.join(", "))
+    run(nappTests.get(key: "TestNapp").test(selection: nappSelection))
     null
   }
 

@@ -541,8 +541,8 @@ type Gomod {
     "**/*.syso",
     "**/go.mod",
     "**/go.sum",
-    "go.work",
-    "go.work.sum",
+    "**/go.work",
+    "**/go.work.sum",
     "vendor/modules.txt",
     "**/default.pgo",
   ]

@@ -8,7 +8,7 @@ import (
 func TestScopeInclude(t *testing.T) {
 	marks := map[string][]string{"web": {"embed"}, "unread": {"cgo", "link"}}
 	got, exclude, ok := scopeInclude([]string{"cmd/app", ".", "web", "web/sub", ""}, marks, []string{"unread/x.c", "other/sub/a.s", "dir.c/"}, nil, nil, true)
-	want := []string{"**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/vendor/modules.txt",
+	want := []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt",
 		"*.go", "*.syso", "default.pgo",
 		"cmd/app/*.go", "cmd/app/*.syso", "cmd/app/default.pgo",
 		"web/**",
@@ -35,7 +35,7 @@ func TestScopeInclude(t *testing.T) {
 	if got, _, ok := scopeInclude([]string{".", "cmd/app"}, nil, nil, nil, links, true); ok {
 		t.Errorf("a symlinked Go file in a directory read: scopeInclude = %q, want the whole source", got)
 	}
-	want = []string{"**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/vendor/modules.txt",
+	want = []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt",
 		"*.go", "*.syso", "default.pgo"}
 	if got, _, ok := scopeInclude([]string{"."}, nil, nil, nil, links, true); !ok || !reflect.DeepEqual(got, want) {
 		t.Errorf("symlinked Go files in directories not read: scopeInclude = %q, %v; want %q", got, ok, want)

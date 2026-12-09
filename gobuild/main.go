@@ -1294,7 +1294,7 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 	// them, from every go.mod and go.sum in the source, and does what it
 	// does before any download, such as switching to the toolchain the
 	// go.mod asks for, which it downloads as a module.
-	include := []string{"**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/vendor/modules.txt"}
+	include := []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt"}
 	download := []string{"go", "mod", "download"}
 	list := []string{"go", "list", "-m", "-f", "{{.GoMod}}"}
 	// The go.mod the build reads its go directive from: the alternate one,
