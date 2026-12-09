@@ -542,7 +542,9 @@ you can act on. The scan catches the same fault and says
 `replace` points at the line that declares it.
 
 **Scan flags mean what they say.** A bare scan follows `go:embed` and local
-`replace` directives. `--test` also follows `go:test:include`, and `--generate`
+`replace` directives, and the modules of a `go.work` that the modules it has
+reached import, as the go command resolves them without a `replace`. `--test`
+also follows `go:test:include`, and `--generate`
 also follows `go:generate:include` and the modules a `go:generate go -C`
 reaches. A lint run asks for neither, because golangci-lint and Staticcheck
 type check the code rather than run it.

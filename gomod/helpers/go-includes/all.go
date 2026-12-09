@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -299,6 +300,11 @@ type localIndex struct {
 	// goFiles holds what the scan needs of each Go file, keyed by
 	// workspace-relative path; goFileFacts fills it on first use.
 	goFiles map[string]*goFileFacts
+	// works holds the go.work each directory holds, once read; workImported
+	// what the modules reached import of the modules of their go.work, by
+	// go.work directory and module.
+	works        map[string]parsedWork
+	workImported map[string][]string
 }
 
 type parsedDirectives struct {
@@ -321,6 +327,8 @@ type goFileFacts struct {
 	// not parse up to the end of its imports.
 	directives []goDirective
 	parseErr   error
+	// imports are the import paths the file names, in file order.
+	imports []string
 	// header is the file's entry in the header pack, with its mode, or
 	// headerErr why it has none.
 	header     []byte
@@ -391,6 +399,11 @@ func readGoFile(full, rel string) *goFileFacts {
 		facts.parseErr = err
 	} else {
 		facts.directives = directivesIn(rel, data)
+		for _, spec := range file.Imports {
+			if importPath, err := strconv.Unquote(spec.Path.Value); err == nil {
+				facts.imports = append(facts.imports, importPath)
+			}
+		}
 	}
 	if !symlink {
 		if err != nil {
@@ -483,13 +496,18 @@ func indexLocal(root string) (*localIndex, error) {
 
 // includesFor returns a module's include patterns, first seen first: its Go
 // sources and directive patterns, then those of every module it reaches through
-// a local replace or, when generating, a go:generate go -C directory, and
-// last, the files that the symlinks among their Go files lead to (linkIncludes).
+// a local replace or, when generating, a go:generate go -C directory, then
+// those of every module of its go.work that the modules it has reached import
+// (workImports), with the go.work files when there is one of those
+// (workFiles), and last, the files that the symlinks among their Go files lead
+// to (linkIncludes).
 func (index *localIndex) includesFor(moduleRoot string, test, generate bool) ([]string, error) {
 	queued := map[string]bool{moduleRoot: true}
 	queue := []string{moduleRoot}
 	var includes []string
 	var reached []string
+	work := index.workFor(moduleRoot)
+	viaWork, imported := false, 0
 
 	for len(queue) > 0 {
 		module := queue[0]
@@ -534,8 +552,26 @@ func (index *localIndex) includesFor(moduleRoot string, test, generate bool) ([]
 				queue = append(queue, nextModule)
 			}
 		}
+
+		// Once what replaces and go -C reach is in, the modules of the go.work
+		// that the modules so far import. Each one added may replace or import
+		// more, so this runs again when its own queue has been through.
+		if len(queue) == 0 && work != nil {
+			for ; imported < len(reached); imported++ {
+				for _, used := range index.workImports(work, reached[imported]) {
+					if !queued[used] {
+						queued[used] = true
+						queue = append(queue, used)
+						viaWork = true
+					}
+				}
+			}
+		}
 	}
 
+	if viaWork {
+		includes = append(includes, work.files(queued)...)
+	}
 	includes = append(includes, index.linkIncludes(reached)...)
 
 	deduped := make([]string, 0, len(includes))

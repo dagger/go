@@ -1174,6 +1174,72 @@ type GoDev {
     null
   }
 
+  """
+  A go.work workspace whose modules don't replace each other builds and tests
+  as plain go does: its modules import each other's packages with no
+  requirement or replace, as go.work lets them, and one of them requires a
+  module that no other names.
+
+  The go command resolves an import of a used module's package to the module's
+  directory, so app's source has to hold lib and util, which lib imports in
+  turn, though nothing in app's go.mod says so: the plan names their packages,
+  and selecting a package's directory from a source without it fails. The
+  module downloads fetch dep, which only lib's go.mod and go.sum name, so they
+  have to read the go.work and each used module's go.mod, which the source
+  holds too, other's among them, a module nothing imports. Each test runs
+  through the path a check takes, which fails a test that didn't run.
+  """
+  testWorkspaceCheck: Void @check {
+    let dep = directory
+      .withNewFile("go.mod", "module example.com/dep\n\ngo 1.25\n")
+      .withNewFile("dep.go", "package dep\n\n// Value is dep's.\nconst Value = 2\n")
+    let tree = directory
+      .withNewFile("go.work", "go 1.27\n\nuse (\n\t./app\n\t./lib\n\t./util\n\t./other\n)\n")
+      .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.27\n")
+      .withNewFile("app/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc main() { fmt.Println(lib.Answer()) }\n")
+      .withNewFile("app/main_test.go", "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/lib\"\n)\n\nfunc TestApp(t *testing.T) {\n\tif lib.Answer() != 42 {\n\t\tt.Fatal(lib.Answer())\n\t}\n}\n")
+      .withNewFile("lib/go.mod", "module example.com/lib\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n")
+      .withNewFile("lib/lib.go", "package lib\n\nimport (\n\t\"example.com/dep\"\n\t\"example.com/util\"\n)\n\n// Answer is util's and dep's.\nfunc Answer() int { return util.Base + dep.Value }\n")
+      .withNewFile("lib/lib_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestLib(t *testing.T) {\n\tif Answer() != 42 {\n\t\tt.Fatal(Answer())\n\t}\n}\n")
+      .withNewFile("util/go.mod", "module example.com/util\n\ngo 1.27\n")
+      .withNewFile("util/util.go", "package util\n\n// Base is a number.\nconst Base = 40\n")
+      .withNewFile("other/go.mod", "module example.com/other\n\ngo 1.27\n")
+      .withNewFile("other/other.go", "package other\n\n// Other is unrelated.\nconst Other = 1\n")
+    # The proxy serves dep as go mod download fetches it, and lib's go.sum is
+    # written from it, in a copy: go mod tidy can't resolve what lib imports
+    # of util, which only the go.work gives it.
+    let made = container.from("golang:1.27.3-alpine")
+      .withExec(["apk", "add", "--no-cache", "zip"])
+      .withDirectory("/z/example.com/dep@v1.0.0", dep)
+      .withDirectory("/ws", tree)
+      .withExec(["sh", "-c", "set -e; cd /z; p=/proxy/example.com/dep/@v; mkdir -p $p; zip -qr $p/v1.0.0.zip example.com/dep@v1.0.0; cp example.com/dep@v1.0.0/go.mod $p/v1.0.0.mod; printf 'v1.0.0\\n' > $p/list; printf '{\"Version\":\"v1.0.0\"}' > $p/v1.0.0.info; mkdir /tidy; cp /ws/lib/go.mod /tidy/; printf 'package lib\\n\\nimport _ \"example.com/dep\"\\n' > /tidy/lib.go; cd /tidy; GOWORK=off GOPROXY=file:///proxy GOSUMDB=off go mod tidy; cp go.sum /ws/lib/go.sum"])
+    let source = made.directory("/ws")
+    let image = container.from("golang:1.27.3-alpine")
+      .withDirectory("/proxy", made.directory("/proxy"))
+      .withEnvVariable("GOPROXY", "file:///proxy")
+      .withEnvVariable("GOSUMDB", "off")
+    # What plain go makes of it, so the fixture is one go accepts.
+    let plain = image
+      .withDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test -v ./app ./lib"])
+    assert(plain.stdout.contains("42\n") and plain.stdout.contains("--- PASS: TestApp") and plain.stdout.contains("--- PASS: TestLib"), "plain go printed: " + plain.stdout)
+    let ws = source.asWorkspace
+    let tool = go(base: image)
+    let built = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
+    let out = image.withFile("/usr/local/bin/app", built).withExec(["app"]).stdout
+    assert(out == "42\n", "the binary built from the workspace printed: " + out)
+    let appTests = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").tests
+    let appSelection = tool.module(ws, "app", findUp: false).packages(ws).subset(keys: ["app"])
+    assert(appTests.keys.contains("TestApp"), "the tests of app weren't all discovered: " + appTests.keys.join(", "))
+    run(appTests.get(key: "TestApp").test(selection: appSelection))
+    let libTests = tool.modules(ws).get(key: "lib").packages(ws).get(key: "lib").tests
+    let libSelection = tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"])
+    assert(libTests.keys.contains("TestLib"), "the tests of lib weren't all discovered: " + libTests.keys.join(", "))
+    run(libTests.get(key: "TestLib").test(selection: libSelection))
+    null
+  }
+
   # What the binary of tree's root package, built in base, prints.
   let stampedSaid(base: Container!, tree: Directory!): String! {
     let ws = tree.asWorkspace
