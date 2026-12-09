@@ -1487,9 +1487,10 @@ type GoDev {
   A custom base whose user is not root builds and tests as that base: the
   build's own execs write under /, which that user can't, so they run as root,
   and the tests run as the base's user, which every way of running a test
-  does. A module the go command fetches directly (GONOPROXY) downloads in the
-  base itself, as its user, with that user's git configuration: the only
-  thing that finds the module's repository here.
+  does, running go included, with a Go cache of its own. A module the go
+  command fetches directly (GONOPROXY) downloads in the base itself, as its
+  user, with that user's git configuration: the only thing that finds the
+  module's repository here.
   """
   nonRootBaseCheck: Void @check {
     let dep = directory
@@ -1498,7 +1499,7 @@ type GoDev {
     let main = directory
       .withNewFile("go.mod", "module example.com/nonroot\n\ngo 1.25\n\nrequire git.internal/dep.git v1.0.0\n")
       .withNewFile("main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"git.internal/dep.git\"\n)\n\nfunc main() { fmt.Println(dep.Answer) }\n")
-      .withNewFile("main_test.go", "package main\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestNotRoot(t *testing.T) {\n\tif os.Getuid() == 0 {\n\t\tt.Fatal(\"the test ran as root\")\n\t}\n}\n")
+      .withNewFile("main_test.go", "package main\n\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestNotRoot(t *testing.T) {\n\tif os.Getuid() == 0 {\n\t\tt.Fatal(\"the test ran as root\")\n\t}\n}\n\nfunc TestRunsGo(t *testing.T) {\n\tdir := t.TempDir()\n\tif err := os.WriteFile(filepath.Join(dir, \"go.mod\"), []byte(\"module example.com/x\\n\\ngo 1.25\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.WriteFile(filepath.Join(dir, \"main.go\"), []byte(\"package main\\n\\nfunc main() {}\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tbuild := exec.Command(\"go\", \"build\", \"-o\", filepath.Join(dir, \"x\"), \".\")\n\tbuild.Dir = dir\n\tbuild.Env = append(os.Environ(), \"GOFLAGS=\", \"GOWORK=off\")\n\tif out, err := build.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"go build: %v\\n%s\", err, out)\n\t}\n}\n\nfunc TestModCacheWritable(t *testing.T) {\n\tout, err := exec.Command(\"go\", \"env\", \"GOMODCACHE\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdir := strings.TrimSpace(string(out))\n\tif err := os.MkdirAll(dir, 0o755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tprobe, err := os.MkdirTemp(dir, \"probe\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Remove(probe); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n")
     let user = container
       .from("golang:1.27.3-alpine")
       .withExec(["apk", "add", "--no-cache", "git"])

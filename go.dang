@@ -1580,8 +1580,27 @@ type GoModule {
 
   # The container the tests run in: this module's Go container, with no Go
   # cache volume, since nothing in it compiles the module.
+  #
+  # withGoCaches set GOCACHE to the root user's directory for the volume this
+  # container drops. A test that runs go as another user then fails making it
+  # ("mkdir /root/.cache: permission denied"), so that user gets back what the
+  # base had, or nothing, which leaves go its own $HOME/.cache/go-build as on a
+  # laptop. A root user keeps GOCACHE as it was.
   let testBase(version: String!): Container! {
-    baseFor(version).withoutMount("/go/pkg/mod").withoutMount("/root/.cache/go-build")
+    let ctr = baseFor(version).withoutMount("/go/pkg/mod").withoutMount("/root/.cache/go-build")
+    if (rootUser(ctr.user)) {
+      ctr
+    } else {
+      let own = if (baseImage == null) { null } else { baseImage.envVariable("GOCACHE") }
+      if (own == null) { ctr.withoutEnvVariable("GOCACHE") } else { ctr.withEnvVariable("GOCACHE", own) }
+    }
+  }
+
+  # Whether a container's user, as its configuration spells it, is root: no
+  # user, a name or id of root, with or without a group.
+  let rootUser(user: String!): Boolean! {
+    let name = user.split(":")[0]!
+    name == "" or name == "root" or name == "0"
   }
 
   """
