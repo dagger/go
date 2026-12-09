@@ -65,10 +65,17 @@ func (m *Gobuild) Discover(
 	// of (sourceImports.ownModules), whose packages the call neither
 	// downloads nor follows, and reports as followed.
 	own []string,
+	// The build's replacements of a module by a version of another that sums
+	// names a zip of (replacementsIn), each as the replaced module's path,
+	// the replacement's and its version. A package of the
+	// replaced module's path is the replacement's. Left out when there are
+	// none, so no other build's call is keyed by it.
+	// +optional
+	replaces []string,
 ) (_ *Discovery, rerr error) {
 	defer reportExec(&rerr)
 	d := &downloader{public: public, private: private, privatePatterns: privatePatterns, vcsImage: m.VcsImage, gomodcache: gomodcache,
-		sums: parseGoSums([]string{sums}), target: newTarget(goenv, tags), hdr: m.Gohdr, own: own}
+		sums: parseGoSums([]string{sums}), target: newTarget(goenv, tags), hdr: m.Gohdr, own: own, replaces: parseReplaceArgs(replaces)}
 	// They are followed as from a package of a source that imports them
 	// and provides none of them.
 	found, err := d.discover(ctx, sourceImports{pkgs: map[string][]string{".": imports}, all: map[string][]string{".": planImports}}, []string{"."})
@@ -106,13 +113,17 @@ func goSum(entries []sumEntry) string {
 // imports one of the source's, which discover follows into the source, the
 // call couldn't follow it, and discover runs here instead. So it does when a
 // dependency's package imports one of the source's modules that go.sum also
-// names, which the call doesn't download.
+// names, which the call doesn't download. The call is given the build's
+// replacements of a module by a module version (replaces), when it has any.
 func (d *downloader) discoverOnce(ctx context.Context, toolImage, goenv string, tags []string, src sourceImports, pkgDirs []string) (*discovered, error) {
 	imports, plan, srcDirs := src.outside(pkgDirs...)
 	own := src.ownModules(d.sums)
 	opts := dagger.GobuildDiscoverOpts{Tags: tags}
 	if d.privatePatterns != "" {
 		opts.Private, opts.PrivatePatterns = d.private, d.privatePatterns
+	}
+	if len(d.replaces) > 0 {
+		opts.Replaces = replaceArgs(d.replaces)
 	}
 	call := dagger.Connect().Gobuild(toolImage, d.hdr, d.vcsImage).Discover(d.public, d.gomodcache, goSum(d.sums), goenv, imports, plan, own, opts)
 	followed, err := call.Followed(ctx)

@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -286,6 +287,9 @@ type localIndex struct {
 	// goDirFilesByModule holds each module's other files in a directory
 	// named like a Go file, such as templates/_dagger.gen.go/defs.go.tmpl.
 	goDirFilesByModule map[string][]string
+	// goLinksByModule holds each module's Go files that are symlinks, which
+	// the go command opens as the files they lead to.
+	goLinksByModule map[string][]string
 	// parsed holds each module's directives once read: a module that several
 	// others reach through local replaces is parsed once, not once for each.
 	parsed map[string]parsedDirectives
@@ -296,6 +300,13 @@ type localIndex struct {
 	// goFiles holds what the scan needs of each Go file, keyed by
 	// workspace-relative path; goFileFacts fills it on first use.
 	goFiles map[string]*goFileFacts
+	// works holds the go.work each directory holds, once read; workImported
+	// what the modules reached import of the modules of their go.work, by
+	// go.work directory and module.
+	works        map[string]parsedWork
+	workImported map[string][]string
+	// pkgDirs holds the directories of each module that hold package files.
+	pkgDirs map[string]map[string]bool
 }
 
 type parsedDirectives struct {
@@ -318,6 +329,8 @@ type goFileFacts struct {
 	// not parse up to the end of its imports.
 	directives []goDirective
 	parseErr   error
+	// imports are the import paths the file names, in file order.
+	imports []string
 	// header is the file's entry in the header pack, with its mode, or
 	// headerErr why it has none.
 	header     []byte
@@ -388,6 +401,11 @@ func readGoFile(full, rel string) *goFileFacts {
 		facts.parseErr = err
 	} else {
 		facts.directives = directivesIn(rel, data)
+		for _, spec := range file.Imports {
+			if importPath, err := strconv.Unquote(spec.Path.Value); err == nil {
+				facts.imports = append(facts.imports, importPath)
+			}
+		}
 	}
 	if !symlink {
 		if err != nil {
@@ -416,8 +434,9 @@ func indexLocal(root string) (*localIndex, error) {
 		moduleSet:          map[string]bool{},
 		goFilesByModule:    map[string][]string{},
 		goDirFilesByModule: map[string][]string{},
+		goLinksByModule:    map[string][]string{},
 	}
-	var goMods, goFiles, goDirFiles []string
+	var goMods, goFiles, goDirFiles, goLinks []string
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -435,6 +454,9 @@ func indexLocal(root string) (*localIndex, error) {
 			goMods = append(goMods, rel)
 		case strings.HasSuffix(d.Name(), ".go"):
 			goFiles = append(goFiles, rel)
+			if d.Type()&fs.ModeSymlink != 0 {
+				goLinks = append(goLinks, rel)
+			}
 		case strings.HasSuffix(path.Dir(rel), ".go") || strings.Contains(path.Dir(rel), ".go/"):
 			goDirFiles = append(goDirFiles, rel)
 		}
@@ -466,20 +488,33 @@ func indexLocal(root string) (*localIndex, error) {
 			index.goDirFilesByModule[moduleRoot] = append(index.goDirFilesByModule[moduleRoot], f)
 		}
 	}
+	for _, f := range goLinks {
+		if moduleRoot, ok := containingModuleDir(index.moduleSet, path.Dir(f)); ok {
+			index.goLinksByModule[moduleRoot] = append(index.goLinksByModule[moduleRoot], f)
+		}
+	}
 	return index, nil
 }
 
 // includesFor returns a module's include patterns, first seen first: its Go
 // sources and directive patterns, then those of every module it reaches through
-// a local replace or, when generating, a go:generate go -C directory.
+// a local replace or, when generating, a go:generate go -C directory, then
+// those of every module of its go.work that the modules it has reached import
+// (workImports), with the go.work files when there is one of those
+// (workFiles), and last, the files that the symlinks among their Go files lead
+// to (linkIncludes).
 func (index *localIndex) includesFor(moduleRoot string, test, generate bool) ([]string, error) {
 	queued := map[string]bool{moduleRoot: true}
 	queue := []string{moduleRoot}
 	var includes []string
+	var reached []string
+	work := index.workFor(moduleRoot)
+	viaWork, imported := false, 0
 
 	for len(queue) > 0 {
 		module := queue[0]
 		queue = queue[1:]
+		reached = append(reached, module)
 
 		directives, err := index.directives(module)
 		if err != nil {
@@ -519,7 +554,27 @@ func (index *localIndex) includesFor(moduleRoot string, test, generate bool) ([]
 				queue = append(queue, nextModule)
 			}
 		}
+
+		// Once what replaces and go -C reach is in, the modules of the go.work
+		// that the modules so far import. Each one added may replace or import
+		// more, so this runs again when its own queue has been through.
+		if len(queue) == 0 && work != nil {
+			for ; imported < len(reached); imported++ {
+				for _, used := range index.workImports(work, reached[imported]) {
+					if !queued[used] {
+						queued[used] = true
+						queue = append(queue, used)
+						viaWork = true
+					}
+				}
+			}
+		}
 	}
+
+	if viaWork {
+		includes = append(includes, work.files(queued)...)
+	}
+	includes = append(includes, index.linkIncludes(reached)...)
 
 	deduped := make([]string, 0, len(includes))
 	seen := map[string]bool{}
@@ -531,6 +586,78 @@ func (index *localIndex) includesFor(moduleRoot string, test, generate bool) ([]
 		deduped = append(deduped, include)
 	}
 	return deduped, nil
+}
+
+// linkIncludes returns the patterns of the files that the symlinks among the
+// Go files of modules lead to (linkTargets): each matches one path as written
+// (literalPattern).
+func (index *localIndex) linkIncludes(modules []string) []string {
+	var includes []string
+	for _, target := range index.linkTargets(modules) {
+		includes = append(includes, literalPattern(target))
+	}
+	return includes
+}
+
+// linkTargets returns the paths of the files that the symlinks among the Go
+// files of modules lead to, through chains of links, named like Go files,
+// which the trees of modules don't hold: a link that leads out of every one
+// of them, as etcd's client/v3 examples do into its tests module. The go
+// command opens a package's every Go file, a test file's link in a build
+// without tests too, and fails when the link leads to nothing. A link that
+// is absolute, or leads out of the workspace, adds nothing. A link to a file
+// that isn't named like a Go file isn't followed: the scan's input (gomod's
+// goSourceInclude) leaves such a file out, so it fails reading the link first.
+func (index *localIndex) linkTargets(modules []string) []string {
+	var targets []string
+	for _, module := range modules {
+		for _, link := range index.goLinksByModule[module] {
+			for cur, hops := link, 0; hops < maxLinks; hops++ {
+				target, err := os.Readlink(filepath.Join(index.root, filepath.FromSlash(cur)))
+				if err != nil || path.IsAbs(filepath.ToSlash(target)) {
+					break
+				}
+				next := path.Join(path.Dir(cur), filepath.ToSlash(target))
+				if next == ".." || strings.HasPrefix(next, "../") {
+					break
+				}
+				if strings.HasSuffix(next, ".go") && !inModules(modules, next) {
+					targets = append(targets, next)
+				}
+				cur = next
+			}
+		}
+	}
+	return targets
+}
+
+// maxLinks is how many symlinks in a chain the system follows to a file: Linux
+// allows 40 and fails the 41st.
+const maxLinks = 40
+
+// inModules reports whether the file at rel is in the tree of any of the
+// module roots.
+func inModules(roots []string, rel string) bool {
+	for _, root := range roots {
+		if root == "." || strings.HasPrefix(rel, root+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+// literalPattern is the include pattern that matches the path rel alone:
+// the characters a pattern reads specially are escaped, as are a leading "!",
+// which takes back what patterns before it selected.
+func literalPattern(rel string) string {
+	var b strings.Builder
+	for i, c := range rel {
+		if strings.ContainsRune(`*?[]^\`, c) || (i == 0 && c == '!') {
+			b.WriteByte('\\')
+		}
+		b.WriteRune(c)
+	}
+	return b.String()
 }
 
 // directives returns the directives of every Go file belonging to a module

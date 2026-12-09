@@ -77,6 +77,16 @@ type GoDev {
     null
   }
 
+  # Runs each named test of the package at dir, in the module at root, the way
+  # dagger check runs a test, which fails one that did not run. A module's or a
+  # package's test(ws) passes when go test ran none of its tests, as when a
+  # TestMain never calls m.Run or a build constraint leaves the test out.
+  let ranTests(tool: Go!, ws: Workspace!, root: String!, dir: String!, names: [String!]!): Void {
+    let selection = tool.modules(ws).get(key: root).packages(ws).subset(keys: [dir])
+    names.map { name => run(selection.get(key: dir).tests.get(key: name).test(selection: selection)) }
+    null
+  }
+
   # A main package that prints message.
   let goMain(message: String!): String! {
     "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"" + message + "\") }\n"
@@ -177,6 +187,78 @@ type GoDev {
     null
   }
 
+  # A module at dir, with one test.
+  let withTestedModule(files: Directory!, dir: String!): Directory! {
+    let at = if (dir == ".") { "" } else { dir + "/" }
+    files
+      .withNewFile(at + "go.mod", "module example.com/m" + dir.replaceMatches(`[^a-z]`, with: "") + "\n\ngo 1.27.3\n")
+      .withNewFile(at + "m_test.go", "package m\n\nimport \"testing\"\n\nfunc TestM(t *testing.T) {}\n")
+  }
+
+  # The module roots whose tests the test setting selects, as skipTest and as
+  # the packages a module offers say, which must agree.
+  let testedRoots(tool: Go!, ws: Workspace!): [String!]! {
+    let roots = pathsOf(tool.modules(ws).list.{{path}})
+    let viaSkip = roots.filter { root => tool.module(ws, root, findUp: false).skipTest(ws) == false }
+    let viaPackages = roots.filter { root => tool.modules(ws).get(key: root).packages(ws).keys.length > 0 }
+    assert(
+      viaSkip == viaPackages,
+      "skipTest selected " + viaSkip.join(", ") + " but the packages' tests are in " + viaPackages.join(", "),
+    )
+    viaSkip
+  }
+
+  let want(name: String!, got: [String!]!, expected: [String!]!): Void {
+    assert(got == expected, name + " tested " + got.join(", ") + ", not " + expected.join(", "))
+  }
+
+  """
+  By default the modules tested are those go test ./... walks into: not a
+  module under a directory named testdata or vendor, or starting with "." or
+  "_", below the directory dagger runs from. "**" keeps every module, a
+  named path selects its modules whatever they are called, and a list of only
+  exclusions starts from the default. Discovery still reports every module.
+  """
+  ignoredModulesCheck: Void @check {
+    let all = [".", ".hidden", "_tools", "svc", "testdata/x", "vendor/y"]
+    let ws = all.reduce(directory) { files, dir => withTestedModule(files, dir) }.asWorkspace
+    assert(
+      pathsOf(go(version: "1.27.3").modules(ws).list.{{path}}) == all,
+      "discovery did not report every module: " + pathsOf(go(version: "1.27.3").modules(ws).list.{{path}}).join(", "),
+    )
+
+    want("the default", testedRoots(go(version: "1.27.3"), ws), [".", "svc"])
+    want("./...", testedRoots(go(version: "1.27.3", test: ["./..."]), ws), [".", "svc"])
+    want("**", testedRoots(go(version: "1.27.3", test: ["**"]), ws), all)
+    want(
+      "./... with named modules",
+      testedRoots(go(version: "1.27.3", test: ["./...", ".hidden", "testdata"]), ws),
+      [".", ".hidden", "svc", "testdata/x"],
+    )
+    want("a named module alone", testedRoots(go(version: "1.27.3", test: ["svc"]), ws), ["svc"])
+    want("only an exclusion", testedRoots(go(version: "1.27.3", test: ["!svc"]), ws), ["."])
+    let none: [String!]! = []
+    want("everything excluded", testedRoots(go(version: "1.27.3", test: ["!**"]), ws), none)
+
+    # Only the elements below the directory dagger runs from count, as for
+    # go test ./...: in a hidden module, or beside a testdata directory, the
+    # modules there are tested.
+    let hidden = ws.withWorkdir(".hidden")
+    want("from a hidden module", testedRoots(go(version: "1.27.3"), hidden), [".hidden"])
+    let beside = ws.withWorkdir("testdata")
+    want("from above a testdata module", testedRoots(go(version: "1.27.3"), beside), [".", "testdata/x"])
+
+    # A module beside the working directory is reached only by naming it, and
+    # judged from the workspace root; the enclosing module is not skipped.
+    let inSvc = ws.withWorkdir("svc")
+    let named = go(version: "1.27.3")
+    assert(named.module(inSvc, ".hidden", findUp: false).skipTest(inSvc), "a hidden module beside the working directory was tested")
+    assert(named.module(inSvc, "testdata/x", findUp: false).skipTest(inSvc), "a testdata module beside the working directory was tested")
+    assert(named.module(inSvc, "svc", findUp: false).skipTest(inSvc) == false, "the module in the working directory was skipped")
+    assert(named.module(inSvc, ".", findUp: false).skipTest(inSvc) == false, "the module enclosing the working directory was skipped")
+    null
+  }
+
   """
   Packages form a collection keyed by workspace directory. get and list build
   the packages at those keys; subset keeps parent order, rejects unknown and
@@ -237,7 +319,7 @@ type GoDev {
   """
   testsCollectionCheck(ws: Workspace!): Void @check {
     let modPath = "testdata/go-module-with-testdata"
-    let tool = go(version: "1.27.3")
+    let tool = go(version: "1.27.3", test: ["**"])
     let packages = tool.modules(ws).get(key: modPath).packages(ws)
     assert(containsPath(packages.keys, modPath), "package discovery missed " + modPath)
     let tests = packages.get(key: modPath).tests
@@ -263,7 +345,7 @@ type GoDev {
       tool.modules(ws).get(key: noPackagesFixturePath).packages(ws).keys.length == 0,
       "a directory with no tests became a package",
     )
-    let skipped = go(version: "1.27.3", test: ["!" + modPath]).modules(ws).get(key: modPath).packages(ws).keys
+    let skipped = go(version: "1.27.3", test: ["**", "!" + modPath]).modules(ws).get(key: modPath).packages(ws).keys
     assert(containsPath(skipped, modPath) == false, "a skipped module offered its test package")
 
     # Names come from the source: tests, fuzz targets and examples with an
@@ -452,6 +534,21 @@ type GoDev {
       .stdout
     assert(fromBatch == "stamped\n", "buildFlags did not reach the batch build: " + fromBatch)
 
+    # -v, from buildFlags or from GOFLAGS, makes go build -n print the name of
+    # each package into the plan the build replays. It changes nothing built.
+    let verbose = [
+      go(version: "1.27.3", buildFlags: ["-v"]),
+      go(version: "1.27.3", goflags: "-v"),
+    ]
+    verbose.map { tool =>
+      let said = mod
+        .base(caller)
+        .withFile("/usr/local/bin/hello", tool.modules(caller).get(key: ".").packages(caller).get(key: "cmd/hello").binary(caller))
+        .withExec(["hello"])
+        .stdout
+      assert(said == "hello\n", "a build with -v printed: " + said)
+    }
+
     # Every platform Go supports is a key. Naming none builds for the engine's
     # platform alone; naming some builds exactly those, cross-compiled.
     let platforms = packages.get(key: "cmd/hello").platforms
@@ -564,7 +661,7 @@ type GoDev {
   Cgo C++ source is mounted and linked when running Go tests.
   """
   cgoCxxCheck(ws: Workspace!): Void @check {
-    let mod = go(base: cgoCxxBase).module(ws, cgoCxxFixturePath)
+    let mod = go(base: cgoCxxBase, test: ["**"]).module(ws, cgoCxxFixturePath)
     mod.test(ws)
   }
 
@@ -849,7 +946,7 @@ type GoDev {
   is downloaded, as the fixture's dependency exists nowhere else.
   """
   vendoredCheck(ws: Workspace!): Void @check {
-    let mod = go.module(ws, vendoredFixturePath)
+    let mod = go(test: ["**"]).module(ws, vendoredFixturePath)
     mod.test(ws)
     let said = mod
       .base(ws)
@@ -967,6 +1064,198 @@ type GoDev {
     let edited = stampedSaid(stamping, ws.withNewFile("other/data.txt", "two\n"))
     assert(first.contains(" 42") and first != " 42\n", "the stamped binary said: " + first)
     assert(edited == first, "an edit outside the build made a new plan: " + first + " then " + edited)
+    null
+  }
+
+  """
+  A go.work workspace whose main module imports packages of others that hold
+  symlinks to files of other directories builds and tests as plain go does.
+  The go command opens every Go file of a package it loads, test files
+  included, so the plan holds what each link leads to, though no package the
+  build reads is in that directory: lib's example test is a link to a file of
+  a module nothing imports, as etcd's client/v3 examples are, and nothing lib
+  replaces: its own tests, run as a module's test and as a check runs one,
+  need the file in its source, which holds what its patterns match and the
+  files its links lead to, one of them with a name a pattern reads specially.
+  And each package's own exec reads the files it compiles from a directory of
+  its own, where a link leads out of it to nothing unless the exec holds that
+  too: linked's Go file, and the test file of its package sub, are links to
+  files of a module it replaces, which is in its source, one of them with a
+  name the filter that selects it reads as a pattern. The modules replace each other by
+  directory, as etcd's do. The test file of sub also imports a module that
+  nothing else in the build does, as etcd's client/v3 examples import a metrics
+  module: it comes from a file proxy in the base, and imports a package of a
+  second module, of which sub's own file imports another package. The build has
+  to follow the link's imports to download the first module, so that the plan
+  holds that package of the second; a plan that holds only the other one fails
+  on it.
+  """
+  testSymlinkCheck: Void @check {
+    let dep = directory
+      .withNewFile("go.mod", "module example.com/dep\n\ngo 1.25\n\nrequire example.com/dep2 v1.0.0\n")
+      .withNewFile("dep.go", "package dep\n\nimport \"example.com/dep2/b\"\n\n// Value is what dep2 holds in b.\nconst Value = b.Value\n")
+    let dep2 = directory
+      .withNewFile("go.mod", "module example.com/dep2\n\ngo 1.25\n")
+      .withNewFile("a/a.go", "package a\n\n// Value is a's.\nconst Value = 1\n")
+      .withNewFile("b/b.go", "package b\n\n// Value is b's.\nconst Value = 7\n")
+    let tree = directory
+      .withNewFile("go.work", "go 1.27\n\nuse (\n\t./app\n\t./lib\n\t./linked\n\t./shared\n\t./tests\n)\n")
+      .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.27\n\nrequire (\n\texample.com/lib v0.0.0\n\texample.com/linked v0.0.0\n)\n\nreplace (\n\texample.com/lib => ../lib\n\texample.com/linked => ../linked\n)\n")
+      .withNewFile("app/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n\t\"example.com/linked\"\n)\n\nfunc main() { fmt.Println(lib.Answer, linked.Extra) }\n")
+      .withNewFile("app/main_test.go", "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/lib\"\n\t\"example.com/linked\"\n)\n\nfunc TestAnswer(t *testing.T) {\n\tif lib.Answer != 42 || linked.Extra != 1 {\n\t\tt.Fatal(lib.Answer, linked.Extra)\n\t}\n}\n")
+      .withNewFile("app/cmd/only/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/linked\"\n)\n\nfunc main() { fmt.Println(linked.Extra) }\n")
+      .withNewFile("lib/go.mod", "module example.com/lib\n\ngo 1.27\n")
+      .withNewFile("lib/lib.go", "package lib\n\n// Answer is the answer.\nconst Answer = 42\n")
+      .withNewFile("lib/lib_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestLib(t *testing.T) {\n\tif Answer != 42 {\n\t\tt.Fatal(Answer)\n\t}\n}\n")
+      .withSymlink("../tests/examples/example[1]_test.go", "lib/example_test.go")
+      .withNewFile("tests/go.mod", "module example.com/tests\n\ngo 1.27\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n")
+      .withNewFile("tests/examples/example[1]_test.go", "package lib_test\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc ExampleAnswer() {\n\tfmt.Println(lib.Answer)\n\t// Output: 42\n}\n")
+      .withNewFile("linked/go.mod", "module example.com/linked\n\ngo 1.27\n\nrequire (\n\texample.com/dep v1.0.0\n\texample.com/dep2 v1.0.0\n\texample.com/shared v0.0.0\n)\n\nreplace example.com/shared => ../shared\n")
+      .withNewFile("linked/linked.go", "package linked\n\n// Name is the package's own.\nconst Name = \"linked\"\n")
+      .withSymlink("../shared/_extra[1].go", "linked/extra.go")
+      .withNewFile("linked/sub/sub.go", "package sub\n\nimport _ \"example.com/dep2/a\"\n\n// Name is the package's own.\nconst Name = \"sub\"\n")
+      .withSymlink("../../shared/sub_test.go", "linked/sub/sub_test.go")
+      .withNewFile("shared/go.mod", "module example.com/shared\n\ngo 1.27\n")
+      .withNewFile("shared/_extra[1].go", "package linked\n\n// Extra is what a link leads to.\nconst Extra = 1\n")
+      .withNewFile("shared/sub_test.go", "package sub\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n\n\t\"example.com/dep\"\n)\n\nfunc TestSub(t *testing.T) {\n\tif Name != \"sub\" || dep.Value != 7 {\n\t\tt.Fatal(Name, dep.Value)\n\t}\n}\n\nfunc ExampleName() {\n\tfmt.Println(Name)\n\t// Output: sub\n}\n")
+    # The proxy serves the two modules as go mod download fetches them, and
+    # linked's go.sum is written from them, in a copy: go mod tidy would
+    # also drop the requirement of shared, which no package of it is imported.
+    let made = container.from("golang:1.27.3-alpine")
+      .withExec(["apk", "add", "--no-cache", "zip"])
+      .withDirectory("/z/example.com/dep@v1.0.0", dep)
+      .withDirectory("/z/example.com/dep2@v1.0.0", dep2)
+      .withDirectory("/ws", tree)
+      .withExec(["sh", "-c", "set -e; cd /z; for n in dep dep2; do p=/proxy/example.com/$n/@v; mkdir -p $p; zip -qr $p/v1.0.0.zip example.com/$n@v1.0.0; cp example.com/$n@v1.0.0/go.mod $p/v1.0.0.mod; printf 'v1.0.0\\n' > $p/list; printf '{\"Version\":\"v1.0.0\"}' > $p/v1.0.0.info; done; mkdir /tidy; cp -a /ws/. /tidy/; cd /tidy/linked; GOWORK=off GOPROXY=file:///proxy GOSUMDB=off go mod tidy; cp go.sum /ws/linked/go.sum"])
+    let source = made.directory("/ws")
+    let image = container.from("golang:1.27.3-alpine")
+      .withDirectory("/proxy", made.directory("/proxy"))
+      .withEnvVariable("GOPROXY", "file:///proxy")
+      .withEnvVariable("GOSUMDB", "off")
+    # What plain go makes of it, so the fixture is one go accepts.
+    let plain = image
+      .withDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test -v ./app ./lib ./linked/..."])
+    assert(plain.stdout.contains("42 1\n") and plain.stdout.contains("--- PASS: TestLib") and plain.stdout.contains("--- PASS: ExampleAnswer") and plain.stdout.contains("--- PASS: TestSub") and plain.stdout.contains("--- PASS: ExampleName"), "plain go printed: " + plain.stdout)
+    let ws = source.asWorkspace
+    let tool = go(base: image)
+    let built = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
+    let out = image.withFile("/usr/local/bin/app", built).withExec(["app"]).stdout
+    assert(out == "42 1\n", "the binary built from the workspace printed: " + out)
+    # A package that imports only linked reads the source narrowed to the
+    # directories it reads (Gobuild.scope), which a link's target isn't in.
+    let only = tool.modules(ws).get(key: "app").packages(ws).get(key: "app/cmd/only").binary(ws)
+    let onlyOut = image.withFile("/usr/local/bin/only", only).withExec(["only"]).stdout
+    assert(onlyOut == "1\n", "the binary of the package that imports only linked printed: " + onlyOut)
+    tool.module(ws, "app", findUp: false).test(ws)
+    # Each test below runs through the path a check takes, which fails a test
+    # that didn't run: module.test and a package's tests' test pass one that
+    # didn't, so a test of a linked file run through them proves only that the
+    # package builds.
+    #
+    # lib's own tests: the package holds a link to a file of a module lib
+    # doesn't replace, so lib's source has to hold that file, or the go
+    # command fails to read the package's directory, whichever test it runs.
+    # TestLib is in a regular file; ExampleAnswer is in the linked one.
+    tool.module(ws, "lib", findUp: false).test(ws)
+    let libTests = tool.modules(ws).get(key: "lib").packages(ws).get(key: "lib").tests
+    let libSelection = tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"])
+    assert(libTests.keys.contains("TestLib") and libTests.keys.contains("ExampleAnswer"), "the tests of lib weren't all discovered: " + libTests.keys.join(", "))
+    run(libTests.get(key: "TestLib").test(selection: libSelection))
+    run(libTests.get(key: "ExampleAnswer").test(selection: libSelection))
+    # The package whose test file is a link: both tests of the linked file.
+    tool.module(ws, "linked", findUp: false).test(ws)
+    let sub = tool.modules(ws).get(key: "linked").packages(ws).get(key: "linked/sub")
+    let subSelection = tool.module(ws, "linked", findUp: false).packages(ws).subset(keys: ["linked/sub"])
+    assert(sub.tests.keys.contains("TestSub") and sub.tests.keys.contains("ExampleName"), "the tests of the linked file weren't all discovered: " + sub.tests.keys.join(", "))
+    run(sub.tests.get(key: "TestSub").test(selection: subSelection))
+    run(sub.tests.get(key: "ExampleName").test(selection: subSelection))
+    null
+  }
+
+  """
+  A go.work workspace whose modules don't replace each other builds and tests
+  as plain go does: its modules import each other's packages with no
+  requirement or replace, as go.work lets them, and one of them requires a
+  module that no other names.
+
+  The go command resolves an import of a used module's package to the module's
+  directory, so app's source has to hold lib and util, which lib imports in
+  turn, though nothing in app's go.mod says so: the plan names their packages,
+  and selecting a package's directory from a source without it fails. The
+  module downloads fetch dep, which only lib's go.mod and go.sum name, so they
+  have to read the go.work and each used module's go.mod, which the source
+  holds too, other's among them, a module nothing imports. Each test runs
+  through the path a check takes, which fails a test that didn't run.
+
+  A second workspace is in nested, below the root and with a go.work of its
+  own that the root's doesn't use: the scan's input, the module downloads and
+  the build's scope read a go.work at any depth, and the go command reads the
+  nearest one.
+  """
+  testWorkspaceCheck: Void @check {
+    let dep = directory
+      .withNewFile("go.mod", "module example.com/dep\n\ngo 1.25\n")
+      .withNewFile("dep.go", "package dep\n\n// Value is dep's.\nconst Value = 2\n")
+    let tree = directory
+      .withNewFile("go.work", "go 1.27\n\nuse (\n\t./app\n\t./lib\n\t./util\n\t./other\n)\n")
+      .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.27\n")
+      .withNewFile("app/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc main() { fmt.Println(lib.Answer()) }\n")
+      .withNewFile("app/main_test.go", "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/lib\"\n)\n\nfunc TestApp(t *testing.T) {\n\tif lib.Answer() != 42 {\n\t\tt.Fatal(lib.Answer())\n\t}\n}\n")
+      .withNewFile("lib/go.mod", "module example.com/lib\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n")
+      .withNewFile("lib/lib.go", "package lib\n\nimport (\n\t\"example.com/dep\"\n\t\"example.com/util\"\n)\n\n// Answer is util's and dep's.\nfunc Answer() int { return util.Base + dep.Value }\n")
+      .withNewFile("lib/lib_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestLib(t *testing.T) {\n\tif Answer() != 42 {\n\t\tt.Fatal(Answer())\n\t}\n}\n")
+      .withNewFile("util/go.mod", "module example.com/util\n\ngo 1.27\n")
+      .withNewFile("util/util.go", "package util\n\n// Base is a number.\nconst Base = 40\n")
+      .withNewFile("other/go.mod", "module example.com/other\n\ngo 1.27\n")
+      .withNewFile("other/other.go", "package other\n\n// Other is unrelated.\nconst Other = 1\n")
+      .withNewFile("nested/go.work", "go 1.27\n\nuse (\n\t./napp\n\t./nlib\n)\n")
+      .withNewFile("nested/napp/go.mod", "module example.com/napp\n\ngo 1.27\n")
+      .withNewFile("nested/napp/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/nlib\"\n)\n\nfunc main() { fmt.Println(nlib.Answer()) }\n")
+      .withNewFile("nested/napp/main_test.go", "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/nlib\"\n)\n\nfunc TestNapp(t *testing.T) {\n\tif nlib.Answer() != 42 {\n\t\tt.Fatal(nlib.Answer())\n\t}\n}\n")
+      .withNewFile("nested/nlib/go.mod", "module example.com/nlib\n\ngo 1.27\n\nrequire example.com/dep v1.0.0\n")
+      .withNewFile("nested/nlib/lib.go", "package nlib\n\nimport \"example.com/dep\"\n\n// Answer is dep's and a base.\nfunc Answer() int { return 40 + dep.Value }\n")
+    # The proxy serves dep as go mod download fetches it, and lib's go.sum is
+    # written from it, in a copy: go mod tidy can't resolve what lib imports
+    # of util, which only the go.work gives it. nlib's is the same.
+    let made = container.from("golang:1.27.3-alpine")
+      .withExec(["apk", "add", "--no-cache", "zip"])
+      .withDirectory("/z/example.com/dep@v1.0.0", dep)
+      .withDirectory("/ws", tree)
+      .withExec(["sh", "-c", "set -e; cd /z; p=/proxy/example.com/dep/@v; mkdir -p $p; zip -qr $p/v1.0.0.zip example.com/dep@v1.0.0; cp example.com/dep@v1.0.0/go.mod $p/v1.0.0.mod; printf 'v1.0.0\\n' > $p/list; printf '{\"Version\":\"v1.0.0\"}' > $p/v1.0.0.info; mkdir /tidy; cp /ws/lib/go.mod /tidy/; printf 'package lib\\n\\nimport _ \"example.com/dep\"\\n' > /tidy/lib.go; cd /tidy; GOWORK=off GOPROXY=file:///proxy GOSUMDB=off go mod tidy; cp go.sum /ws/lib/go.sum; cp go.sum /ws/nested/nlib/go.sum"])
+    let source = made.directory("/ws")
+    let image = container.from("golang:1.27.3-alpine")
+      .withDirectory("/proxy", made.directory("/proxy"))
+      .withEnvVariable("GOPROXY", "file:///proxy")
+      .withEnvVariable("GOSUMDB", "off")
+    # What plain go makes of it, so the fixture is one go accepts.
+    let plain = image
+      .withDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test -v ./app ./lib; cd nested; go build -o /tmp/napp ./napp && /tmp/napp; go test -v ./napp ./nlib"])
+    assert(plain.stdout.contains("42\n") and plain.stdout.contains("--- PASS: TestApp") and plain.stdout.contains("--- PASS: TestLib") and plain.stdout.contains("--- PASS: TestNapp"), "plain go printed: " + plain.stdout)
+    let ws = source.asWorkspace
+    let tool = go(base: image)
+    let built = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
+    let out = image.withFile("/usr/local/bin/app", built).withExec(["app"]).stdout
+    assert(out == "42\n", "the binary built from the workspace printed: " + out)
+    let appTests = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").tests
+    let appSelection = tool.module(ws, "app", findUp: false).packages(ws).subset(keys: ["app"])
+    assert(appTests.keys.contains("TestApp"), "the tests of app weren't all discovered: " + appTests.keys.join(", "))
+    run(appTests.get(key: "TestApp").test(selection: appSelection))
+    let libTests = tool.modules(ws).get(key: "lib").packages(ws).get(key: "lib").tests
+    let libSelection = tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"])
+    assert(libTests.keys.contains("TestLib"), "the tests of lib weren't all discovered: " + libTests.keys.join(", "))
+    run(libTests.get(key: "TestLib").test(selection: libSelection))
+    # The workspace below the root: its go.work is the nearest to its modules.
+    let nbuilt = tool.modules(ws).get(key: "nested/napp").packages(ws).get(key: "nested/napp").binary(ws)
+    let nout = image.withFile("/usr/local/bin/napp", nbuilt).withExec(["napp"]).stdout
+    assert(nout == "42\n", "the binary built from the workspace below the root printed: " + nout)
+    let nappTests = tool.modules(ws).get(key: "nested/napp").packages(ws).get(key: "nested/napp").tests
+    let nappSelection = tool.module(ws, "nested/napp", findUp: false).packages(ws).subset(keys: ["nested/napp"])
+    assert(nappTests.keys.contains("TestNapp"), "the tests of napp weren't all discovered: " + nappTests.keys.join(", "))
+    run(nappTests.get(key: "TestNapp").test(selection: nappSelection))
     null
   }
 
@@ -1220,6 +1509,79 @@ type GoDev {
   }
 
   """
+  A go.mod that replaces a module with a fork under another module path
+  builds as the go command builds it: the fork's packages are the replaced
+  module's, and what they import is read, though nothing else of the build
+  imports it. Here the fork imports the root package of a module that the
+  project itself imports only a subpackage of. So it is when the replace
+  quotes its version, as a go.mod may, and when it is in the alternate go.mod
+  a -modfile flag names, which the build reads in place of the go.mod. A
+  replace of a version of a module that the build doesn't select is ignored,
+  as the go command ignores it, whether no proxy serves its replacement but
+  go.sum still names it, or the replacement is served and imports a module
+  no proxy serves that go.sum still names. The modules come from a file proxy in the base, as from
+  any module proxy.
+  """
+  renamedReplaceCheck: Void @check {
+    let util = directory
+      .withNewFile("go.mod", "module example.com/rnutil\n\ngo 1.25\n")
+      .withNewFile("util.go", "package rnutil\n\nconst Base = 40\n")
+      .withNewFile("sub/sub.go", "package sub\n\nconst Two = 2\n")
+    let stale = directory
+      .withNewFile("go.mod", "module example.com/rnstale\n\ngo 1.25\n")
+      .withNewFile("stale.go", "package rnstale\n\nconst Three = 3\n")
+    # A replacement of a version the build doesn't select, which imports a
+    # module no proxy serves.
+    let staleFork = directory
+      .withNewFile("go.mod", "module example.com/rnstalefork\n\ngo 1.25\n\nrequire example.com/rnolddep v1.0.0\n")
+      .withNewFile("stalefork.go", "package rnstale\n\nimport _ \"example.com/rnolddep\"\n\nconst Three = 3\n")
+    let oldDep = directory
+      .withNewFile("go.mod", "module example.com/rnolddep\n\ngo 1.25\n")
+      .withNewFile("old.go", "package rnolddep\n")
+    # A fork keeps the module path it was forked from.
+    let fork = directory
+      .withNewFile("go.mod", "module example.com/rnorig\n\ngo 1.25\n\nrequire example.com/rnutil v1.0.0\n")
+      .withNewFile("orig.go", "package rnorig\n\nimport \"example.com/rnutil\"\n\nconst Answer = rnutil.Base + 2\n")
+    let main = directory
+      .withNewFile("go.mod", "module example.com/rnapp\n\ngo 1.25\n\nrequire (\n\texample.com/rnorig v1.0.0\n\texample.com/rnstale v1.1.0\n\texample.com/rnutil v1.0.0\n)\n\nreplace example.com/rnorig => example.com/rnfork \"v1.0.0\"\n\nreplace example.com/rnstale v1.0.0 => example.com/rnstalefork v1.0.0\n\nreplace example.com/rnstale v0.9.0 => example.com/rnstalegone v1.0.0\n")
+      .withNewFile("main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/rnorig\"\n\t\"example.com/rnstale\"\n\t\"example.com/rnutil/sub\"\n)\n\nfunc main() { fmt.Println(rnorig.Answer, sub.Two, rnstale.Three) }\n")
+    # The proxy serves the fork under its own path, the go.sum is written from
+    # it, and the go command's own build of the project prints what the
+    # binary must.
+    let image = container.from("golang:1.27.3-alpine")
+    let made = image
+      .withExec(["apk", "add", "--no-cache", "zip"])
+      .withDirectory("/z/example.com/rnutil@v1.0.0", util)
+      .withDirectory("/z/example.com/rnfork@v1.0.0", fork)
+      .withDirectory("/z/example.com/rnstale@v1.1.0", stale)
+      .withDirectory("/z/example.com/rnstalefork@v1.0.0", staleFork)
+      .withDirectory("/z/example.com/rnolddep@v1.0.0", oldDep)
+      .withDirectory("/ws", main)
+      .withNewFile("/sums.sh", "set -e\nfor m in \"$@\"; do\n  go mod download -json example.com/$m@v1.0.0 > /dl.json\n  sum=$(grep -o '\"Sum\": \"h1:[^\"]*\"' /dl.json | cut -d'\"' -f4)\n  mod=$(grep -o '\"GoModSum\": \"h1:[^\"]*\"' /dl.json | cut -d'\"' -f4)\n  test -n \"$sum\" && test -n \"$mod\"\n  echo \"example.com/$m v1.0.0 $sum\" >> go.sum\n  echo \"example.com/$m v1.0.0/go.mod $mod\" >> go.sum\ndone\n")
+      .withExec(["sh", "-c", "set -e; cd /z; for m in rnutil@v1.0.0 rnfork@v1.0.0 rnstale@v1.1.0 rnstalefork@v1.0.0 rnolddep@v1.0.0; do n=${m%@*}; v=${m#*@}; p=/proxy/example.com/$n/@v; mkdir -p $p; zip -qr $p/$v.zip example.com/$m; cp example.com/$m/go.mod $p/$v.mod; printf '%s\\n' $v > $p/list; printf '{\"Version\":\"%s\"}' $v > $p/$v.info; done; cd /ws; export GOPROXY=file:///proxy GOSUMDB=off; go mod tidy; grep -q '^example.com/rnfork v1.0.0 ' go.sum; ! grep -q '^example.com/rnorig ' go.sum; sh /sums.sh rnstalefork rnolddep; echo 'example.com/rnstalegone v1.0.0 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=' >> go.sum; rm -rf /proxy/example.com/rnolddep; go run . > /plain.txt"])
+    let base = image
+      .withDirectory("/proxy", made.directory("/proxy"))
+      .withEnvVariable("GOPROXY", "file:///proxy")
+      .withEnvVariable("GOSUMDB", "off")
+    let want = made.file("/plain.txt").contents
+    assert(want == "42 2 3\n", "the go command's binary printed: " + want)
+    let ws = made.directory("/ws").asWorkspace
+    let built = go(base: base).modules(ws).get(key: ".").packages(ws).get(key: ".").binary(ws)
+    let out = base.withFile("/usr/local/bin/rnapp", built).withExec(["rnapp"]).stdout
+    assert(out == want, "the binary printed: " + out)
+    # The go.mod names no replace, nor a module: the alternate one has them.
+    let alt = made.directory("/ws")
+      .withFile("alt.mod", made.file("/ws/go.mod"))
+      .withFile("alt.sum", made.file("/ws/go.sum"))
+      .withNewFile("go.mod", "module example.com/rnapp\n\ngo 1.25\n")
+      .asWorkspace
+    let builtAlt = go(base: base, buildFlags: ["-modfile=alt.mod"], includeExtraFiles: ["alt.mod", "alt.sum"]).modules(alt).get(key: ".").packages(alt).get(key: ".").binary(alt)
+    let outAlt = base.withFile("/usr/local/bin/rnapp", builtAlt).withExec(["rnapp"]).stdout
+    assert(outAlt == want, "the binary built with -modfile printed: " + outAlt)
+    null
+  }
+
+  """
   A cgo or assembly package in the source #includes files from elsewhere in
   it, which no plan line names: outside its module, of names no pattern
   covers, that the caller adds with includeExtraFiles, and in directories
@@ -1245,6 +1607,128 @@ type GoDev {
     let built = go(base: base, includeExtraFiles: ["native/**", "hdr.go/**"]).modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
     let out = base.withFile("/usr/local/bin/srcinc", built).withExec(["srcinc"]).stdout
     assert(out == "42 7\n", "the source's included values: " + out)
+    null
+  }
+
+  # A module whose tests assert who runs them, that they can write beside
+  # themselves and in their home, that a read-only file refuses them and that
+  # they can run go, for a test user whose uid and gid are want.
+  let userWorkspace(want: String!): Workspace! {
+    directory
+      .withNewFile("go.mod", "module example.com/user\n\ngo 1.27.3\n")
+      .withNewFile("user_test.go", "package user\n\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nconst want = WANT\n\nfunc TestUser(t *testing.T) {\n\tif os.Getuid() != want || os.Getgid() != want {\n\t\tt.Fatalf(\"running as uid %d gid %d, want %d\", os.Getuid(), os.Getgid(), want)\n\t}\n}\n\nfunc TestHome(t *testing.T) {\n\thome, err := os.UserHomeDir()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif want != 0 && home != \"/home/runner\" {\n\t\tt.Fatalf(\"home is %q\", home)\n\t}\n\tif err := os.WriteFile(filepath.Join(home, \"probe\"), nil, 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n\nfunc TestWritesBesideItself(t *testing.T) {\n\tif err := os.WriteFile(\"written.txt\", []byte(\"x\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n\nfunc TestReadOnlyFile(t *testing.T) {\n\tpath := filepath.Join(t.TempDir(), \"ro\")\n\tif err := os.WriteFile(path, nil, 0o444); err != nil {\n\t\tt.Fatal(err)\n\t}\n\terr := os.WriteFile(path, []byte(\"x\"), 0o644)\n\tif want == 0 && err != nil {\n\t\tt.Fatalf(\"root could not write a read-only file: %v\", err)\n\t}\n\tif want != 0 && err == nil {\n\t\tt.Fatal(\"a read-only file was written\")\n\t}\n}\n\nfunc TestRunsGo(t *testing.T) {\n\tdir := t.TempDir()\n\tif err := os.WriteFile(filepath.Join(dir, \"go.mod\"), []byte(\"module example.com/x\\n\\ngo 1.27\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.WriteFile(filepath.Join(dir, \"main.go\"), []byte(\"package main\\n\\nfunc main() {}\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tbuild := exec.Command(\"go\", \"build\", \"-o\", filepath.Join(dir, \"x\"), \".\")\n\tbuild.Dir = dir\n\tbuild.Env = append(os.Environ(), \"GOFLAGS=\", \"GOWORK=off\")\n\tif out, err := build.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"go build: %v\\n%s\", err, out)\n\t}\n}\n\nfunc TestModCacheWritable(t *testing.T) {\n\tout, err := exec.Command(\"go\", \"env\", \"GOMODCACHE\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdir := strings.TrimSpace(string(out))\n\tif err := os.MkdirAll(dir, 0o755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tprobe, err := os.MkdirTemp(dir, \"probe\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Remove(probe); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n".replaceMatches("WANT", with: want))
+      .withNewFile("sub/sub_test.go", "package sub\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestWritesBesideItselfInSub(t *testing.T) {\n\tif err := os.WriteFile(\"written.txt\", []byte(\"x\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n")
+      .asWorkspace
+  }
+
+  """
+  The default image runs tests as an ordinary user, "runner" with uid and gid
+  1001, with a home of its own, a go cache it can write and a source it can
+  write beside, as on a GitHub runner; a custom base keeps the user it is set
+  to, root included.
+  """
+  unprivilegedTestsCheck: Void @check {
+    let userTests = ["TestUser", "TestHome", "TestWritesBesideItself", "TestReadOnlyFile", "TestRunsGo", "TestModCacheWritable"]
+    let ordinary = userWorkspace("1001")
+    let ordinaryTool = go(version: "1.27.3")
+    ordinaryTool.module(ordinary, ".", findUp: false).test(ordinary)
+    ordinaryTool.modules(ordinary).get(key: ".").packages(ordinary).get(key: "sub").tests.test(ordinary)
+    ranTests(ordinaryTool, ordinary, ".", ".", userTests)
+    ranTests(ordinaryTool, ordinary, ".", "sub", ["TestWritesBesideItselfInSub"])
+    let root = userWorkspace("0")
+    let rootTool = go(base: base)
+    rootTool.module(root, ".", findUp: false).test(root)
+    ranTests(rootTool, root, ".", ".", userTests)
+    ranTests(rootTool, root, ".", "sub", ["TestWritesBesideItselfInSub"])
+    null
+  }
+
+  # Whether the Go container of the module at the workspace root, with the
+  # build flags applying, has a C compiler on its path.
+  let hasCompiler(tool: Go!, ws: Workspace!): Boolean! {
+    tool.module(ws, ".", findUp: false).base(ws).withExec(["sh", "-c", "command -v gcc"], expect: ANY).exitCode == 0
+  }
+
+  """
+  -race on the default image adds the C compiler it needs, and nothing else
+  does: GOFLAGS' -race gives every container one and buildFlags' gives the
+  builds one, the last -race decides, and a custom base is left as it is.
+  With it a test with a data race fails, a package using cgo is tested,
+  discovery lists a file constrained to cgo as go test -race does, and a
+  binary reports it was built with -race.
+  """
+  raceCompilerCheck: Void @check {
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/race\n\ngo 1.27.3\n")
+      .withNewFile("racy/racy_test.go", "package racy\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestRacy(t *testing.T) {\n\tvar x int\n\tvar wg sync.WaitGroup\n\tfor i := 0; i < 2; i++ {\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfor j := 0; j < 1000; j++ {\n\t\t\t\tx++\n\t\t\t}\n\t\t}()\n\t}\n\twg.Wait()\n\tt.Log(x)\n}\n")
+      .withNewFile("c/c.go", "package c\n\n/*\nint one(void) { return 1; }\n*/\nimport \"C\"\n\nfunc One() int { return int(C.one()) }\n")
+      .withNewFile("c/c_test.go", "package c\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal(One())\n\t}\n}\n")
+      .withNewFile("c/cgo_test.go", "//go:build cgo\n\npackage c\n\nimport \"testing\"\n\nfunc TestCgoTag(t *testing.T) {}\n")
+      .withNewFile("who/main.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime/debug\"\n)\n\nfunc main() {\n\tinfo, _ := debug.ReadBuildInfo()\n\tfor _, s := range info.Settings {\n\t\tif s.Key == \"-race\" {\n\t\t\tfmt.Println(\"race\", s.Value)\n\t\t}\n\t}\n}\n")
+      .asWorkspace
+
+    let raced = go(version: "1.27.3", goflags: "-race")
+    let packages = raced.modules(ws).get(key: ".").packages(ws)
+    let found = packages.get(key: "c").tests.keys
+    assert(
+      containsPath(found, "TestOne") and containsPath(found, "TestCgoTag"),
+      "discovery with -race did not list the cgo package's tests: " + found.join(", "),
+    )
+    packages.get(key: "c").tests.test(ws)
+    ranTests(raced, ws, ".", "c", ["TestOne", "TestCgoTag"])
+    # The racy test passes without -race, and with it fails reporting the data
+    # race: the diagnostic is in the failure of the test's own run.
+    let plain = go(version: "1.27.3").modules(ws).get(key: ".").packages(ws)
+    plain.get(key: "racy").tests.test(ws)
+    ranTests(go(version: "1.27.3"), ws, ".", "racy", ["TestRacy"])
+    let failed = {
+      run(
+        packages.get(key: "racy").tests.get(key: "TestRacy").test(
+          selection: raced.modules(ws).get(key: ".").packages(ws).subset(keys: ["racy"]),
+        ),
+      )
+      "no failure"
+    } rescue {
+      err: Error => err.message
+    }
+    assert(failed.contains("WARNING: DATA RACE"), "the race detector did not report the race: " + failed)
+
+    let built = go(version: "1.27.3", buildFlags: ["-race"]).modules(ws).get(key: ".").packages(ws).get(key: "who").binary(ws)
+    let said = raced.module(ws, ".", findUp: false).base(ws).withFile("/usr/local/bin/who", built).withExec(["who"]).stdout
+    assert(said == "race true\n", "the binary built with -race printed: " + said)
+
+    assert(hasCompiler(go(version: "1.27.3"), ws) == false, "the default image has a compiler without -race")
+    assert(hasCompiler(raced, ws), "GOFLAGS' -race did not add a compiler")
+    assert(hasCompiler(go(version: "1.27.3", goflags: "-race=false"), ws) == false, "-race=false added a compiler")
+    assert(hasCompiler(go(version: "1.27.3", goflags: "-race -race=false"), ws) == false, "a later -race=false did not decide")
+    assert(hasCompiler(go(version: "1.27.3", buildFlags: ["-race"]), ws), "buildFlags' -race did not add a compiler to builds")
+    assert(hasCompiler(go(version: "1.27.3", buildFlags: ["-race", "-race=false"]), ws) == false, "a later -race=false in buildFlags did not decide")
+    assert(
+      hasCompiler(go(version: "1.27.3", goflags: "-race", buildFlags: ["-race=false"]), ws) == false,
+      "buildFlags' -race=false did not turn off GOFLAGS' -race for builds",
+    )
+    # Another flag's value is not a flag, in GOFLAGS' quotes or in the next argument.
+    assert(
+      hasCompiler(go(version: "1.27.3", goflags: "-race \"-ldflags=-X 'main.label=before -race=false after'\""), ws),
+      "a -race=false inside a quoted ldflags turned off -race",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-race", "-ldflags", "-race=false"]), ws),
+      "a -race=false that is -ldflags' value turned off -race",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-ldflags=-X main.label=-race"]), ws) == false,
+      "a -race inside an ldflags value turned -race on",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-ldflags", "-race"]), ws) == false,
+      "a -race that is -ldflags' value turned -race on",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-buildvcs", "-race"]), ws),
+      "a bare -buildvcs took -race as its value",
+    )
+    assert(hasCompiler(go(base: base, goflags: "-race"), ws) == false, "a custom base was given a compiler")
     null
   }
 
@@ -1396,6 +1880,50 @@ type GoDev {
   }
 
   """
+  A custom base whose user is not root builds and tests as that base: the
+  build's own execs write under /, which that user can't, so they run as root,
+  and the tests run as the base's user, which every way of running a test
+  does, running go included, with a Go cache of its own. A module the go
+  command fetches directly (GONOPROXY) downloads in the base itself, as its
+  user, with that user's git configuration: the only thing that finds the
+  module's repository here.
+  """
+  nonRootBaseCheck: Void @check {
+    let dep = directory
+      .withNewFile("go.mod", "module git.internal/dep.git\n\ngo 1.25\n")
+      .withNewFile("dep.go", "package dep\n\nconst Answer = 42\n")
+    let main = directory
+      .withNewFile("go.mod", "module example.com/nonroot\n\ngo 1.25\n\nrequire git.internal/dep.git v1.0.0\n")
+      .withNewFile("main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"git.internal/dep.git\"\n)\n\nfunc main() { fmt.Println(dep.Answer) }\n")
+      .withNewFile("main_test.go", "package main\n\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nfunc TestNotRoot(t *testing.T) {\n\tif os.Getuid() == 0 {\n\t\tt.Fatal(\"the test ran as root\")\n\t}\n}\n\nfunc TestRunsGo(t *testing.T) {\n\tdir := t.TempDir()\n\tif err := os.WriteFile(filepath.Join(dir, \"go.mod\"), []byte(\"module example.com/x\\n\\ngo 1.25\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.WriteFile(filepath.Join(dir, \"main.go\"), []byte(\"package main\\n\\nfunc main() {}\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tbuild := exec.Command(\"go\", \"build\", \"-o\", filepath.Join(dir, \"x\"), \".\")\n\tbuild.Dir = dir\n\tbuild.Env = append(os.Environ(), \"GOFLAGS=\", \"GOWORK=off\")\n\tif out, err := build.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"go build: %v\\n%s\", err, out)\n\t}\n}\n\nfunc TestModCacheWritable(t *testing.T) {\n\tout, err := exec.Command(\"go\", \"env\", \"GOMODCACHE\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdir := strings.TrimSpace(string(out))\n\tif err := os.MkdirAll(dir, 0o755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tprobe, err := os.MkdirTemp(dir, \"probe\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Remove(probe); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n")
+    let user = container
+      .from("golang:1.27.3-alpine")
+      .withExec(["apk", "add", "--no-cache", "git"])
+      .withExec(["adduser", "-D", "-u", "1001", "runner"])
+      .withDirectory("/src/dep", dep)
+      .withExec(["sh", "-c", "set -e; cd /src/dep; git init -q; git add -A; git -c user.name=t -c user.email=t@example.com commit -qm v1; git tag v1.0.0; mkdir /repos; git clone -q --bare /src/dep /repos/dep.git; chown -R runner /repos"])
+      .withUser("runner")
+      .withEnvVariable("HOME", "/home/runner")
+      .withExec(["git", "config", "--global", "url./repos/.insteadOf", "https://git.internal/"])
+      .withEnvVariable("GONOPROXY", "git.internal")
+      .withEnvVariable("GOSUMDB", "off")
+    let made = user
+      .withDirectory("/ws", main, owner: "runner")
+      .withWorkdir("/ws")
+      .withExec(["go", "mod", "tidy"])
+    let ws = made.directory("/ws").asWorkspace
+    let tool = go(base: user)
+    tool.module(ws, ".", findUp: false).test(ws)
+    let tests = tool.modules(ws).get(key: ".").packages(ws).get(key: ".").tests
+    tests.subset(keys: ["TestNotRoot"]).test(ws)
+    ranTests(tool, ws, ".", ".", ["TestNotRoot", "TestRunsGo", "TestModCacheWritable"])
+    let built = tool.modules(ws).get(key: ".").packages(ws).get(key: ".").binary(ws)
+    let out = container.from("golang:1.27.3-alpine").withFile("/usr/local/bin/nonroot", built).withExec(["nonroot"]).stdout
+    assert(out == "42\n", "the binary built in a base with a user printed: " + out)
+    null
+  }
+
+  """
   A build whose plan fails after planning its dependencies reports the go
   command's own error, though the plan printed many dependencies' steps, and
   blank lines around each, before it: here a cgo package with a flag that
@@ -1487,6 +2015,79 @@ type GoDev {
       err: Error => err.message
     }
     assert(failure.contains("broken/broken.go") and failure.contains("example.com/nowhere/missing"), "the broken package's error: " + failure)
+  }
+
+  """
+  The selected packages of a module take their test binaries from one set,
+  and a package that doesn't build has its failure in the set, as go test
+  reports it while it runs the packages that build: the others pass, the
+  package and the one that imports it fail with the compiler's error, and the
+  module's set of test binaries names each of them. A package outside the
+  selection is not in the set. A package whose directory is named like a
+  failure, as foo.failure, passes beside them: no failure is in a package's
+  place.
+  """
+  brokenPackageTestSetCheck: Void @check {
+    let test = "import \"testing\"\n\nfunc TestOne(t *testing.T) {}\n"
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/set\n\ngo 1.22\n")
+      .withNewFile("set.go", "package set\n")
+      .withNewFile("set_test.go", "package set\n\n" + test)
+      .withNewFile("foo.failure/foo.go", "package foo\n")
+      .withNewFile("foo.failure/foo_test.go", "package foo\n\n" + test)
+      .withNewFile("good1/good1.go", "package good1\n\n// Answer is the answer.\nfunc Answer() int { return 42 }\n")
+      .withNewFile("good1/good1_test.go", "package good1\n\n" + test)
+      .withNewFile("good2/good2.go", "package good2\n\nimport \"example.com/set/good1\"\n\n// Twice is twice the answer.\nfunc Twice() int { return 2 * good1.Answer() }\n")
+      .withNewFile("good2/good2_test.go", "package good2\n\n" + test)
+      .withNewFile("broken/broken.go", "package broken\n\n// Value doesn't build.\nvar Value = undefinedSymbol\n")
+      .withNewFile("broken/broken_test.go", "package broken\n\n" + test)
+      .withNewFile("dep/dep.go", "package dep\n\nimport \"example.com/set/broken\"\n\nvar _ = broken.Value\n")
+      .withNewFile("dep/dep_test.go", "package dep\n\n" + test)
+      .withNewFile("unselected/unselected.go", "package unselected\n")
+      .withNewFile("unselected/unselected_test.go", "package unselected\n\n" + test)
+      .asWorkspace
+    let packages = go(version: "1.27.3").modules(ws).get(key: ".").packages(ws)
+    let selected = packages.subset(keys: [".", "broken", "dep", "foo.failure", "good1", "good2"])
+    let results = {{
+      root: selected.get(key: ".").testResults.file("0").contents,
+      broken: selected.get(key: "broken").testResults.file("0").contents,
+      dep: selected.get(key: "dep").testResults.file("0").contents,
+      foo: selected.get(key: "foo.failure").testResults.file("0").contents,
+      good1: selected.get(key: "good1").testResults.file("0").contents,
+      good2: selected.get(key: "good2").testResults.file("0").contents,
+    }}
+    assert(
+      results.good1 == "" and results.good2 == "" and results.root == "" and results.foo == "",
+      "a package that builds failed: good1 " + results.good1 + ", good2 " + results.good2 + ", the root " + results.root + ", foo.failure " + results.foo,
+    )
+    assert(
+      results.broken.hasPrefix("package failed to build\n") and results.broken.contains("undefined: undefinedSymbol"),
+      "the package that doesn't build: " + results.broken,
+    )
+    assert(
+      results.dep.hasPrefix("package failed to build\n") and results.dep.contains("undefined: undefinedSymbol"),
+      "the package that imports it: " + results.dep,
+    )
+    let failure = {
+      selected.testBinary(ws).entries
+      "no failure"
+    } rescue {
+      err: Error => err.message
+    }
+    assert(
+      failure.contains("Go package broken failed to build") and failure.contains("Go package dep failed to build"),
+      "the set's failure did not name both packages: " + failure,
+    )
+    assert(
+      failure.contains("good1") == false and failure.contains("good2") == false and failure.contains("foo.failure") == false,
+      "the set's failure named a package that builds: " + failure,
+    )
+    assert(failure.contains("unselected") == false, "the set held a package outside the selection: " + failure)
+    let built = packages.subset(keys: [".", "foo.failure", "good1", "good2"]).testBinary(ws).entries
+    assert(
+      built.length == 4 and built.contains("set.test") and built.contains("foo.failure/") and built.contains("good1/") and built.contains("good2/"),
+      "the set of the packages that build holds: " + built.join(", "),
+    )
   }
 
   """
@@ -1944,7 +2545,7 @@ type GoDev {
   source files without a custom base container.
   """
   goflagsCheck(ws: Workspace!): Void @check {
-    let tool = go(version: "1.27.3", goflags: "-tags=extended")
+    let tool = go(version: "1.27.3", goflags: "-tags=extended", test: ["**"])
     assert(
       tool.goflags == "-tags=extended",
       "constructor did not expose goflags: " + (tool.goflags ?? "<null>"),
@@ -2031,7 +2632,7 @@ type GoDev {
   again under another name.
   """
   mountPathCheck(ws: Workspace!): Void @check {
-    let mod = go(version: "1.27.3", mountPath: "/src/hugo").module(ws, mountPathFixturePath)
+    let mod = go(version: "1.27.3", mountPath: "/src/hugo", test: ["**"]).module(ws, mountPathFixturePath)
     assert(
       mod.mountPath == "/src/hugo",
       "module did not expose the configured mount path: " + mod.mountPath,
@@ -2073,7 +2674,7 @@ type GoDev {
     # the check exercises failure naming without reporting a failed test.
     let failing = noPackagesFixturePath
     let passing = "testdata/go-module-with-testdata"
-    let single = { go(version: "1.27.3").module(ws, failing).test(ws); "no failure" } rescue {
+    let single = { go(version: "1.27.3", test: ["**"]).module(ws, failing).test(ws); "no failure" } rescue {
       err: Error => err.message
     }
     assert(
@@ -2081,7 +2682,7 @@ type GoDev {
       "single module failure did not name the module: " + single,
     )
 
-    let passed = { go(version: "1.27.3").module(ws, passing).test(ws); "no failure" } rescue {
+    let passed = { go(version: "1.27.3", test: ["**"]).module(ws, passing).test(ws); "no failure" } rescue {
       err: Error => err.message
     }
     assert(passed == "no failure", "a passing module failed: " + passed)
@@ -2172,6 +2773,7 @@ type GoDev {
   baseCheck(ws: Workspace!): Void @check {
     let tool = go(
       base: base,
+      test: ["**"],
     )
     let mod = tool.module(ws, baseFixturePath)
 
@@ -2234,7 +2836,7 @@ type GoDev {
   Per-module introspection fields must expose the source selection intermediates.
   """
   moduleIntrospectionCheck(ws: Workspace!): Void @check {
-    let mod = go(version: "1.27.3").module(ws, "testdata/go-module-with-testdata/testdata")
+    let mod = go(version: "1.27.3", test: ["**"]).module(ws, "testdata/go-module-with-testdata/testdata")
 
     assert(
       go.version == null,
@@ -2377,7 +2979,7 @@ type GoDev {
 
     let skipped = tool.module(ws, "testdata/go-module-excluded")
     assert(
-      skipped.skipTest,
+      skipped.skipTest(ws),
       "module did not detect test skip config",
     )
     assert(
@@ -2387,7 +2989,7 @@ type GoDev {
 
     let treeSkipped = tool.module(ws, "testdata/go-module-skip-tree/nested")
     assert(
-      treeSkipped.skipTest,
+      treeSkipped.skipTest(ws),
       "nested module did not inherit test skip config from ancestor",
     )
     assert(
@@ -2396,7 +2998,7 @@ type GoDev {
     )
 
     assert(
-      mod.skipTest == false,
+      mod.skipTest(ws) == false,
       "module without skip config reported skipped tests",
     )
     assert(
@@ -3171,6 +3773,19 @@ type GoDev {
     selectedCheck(ws, selectionFixture, selectionArgs("renamed"), passed: 8, alias: "renamed")
   }
 
+  # Each package runs its own selected tests, as go test of that package
+  # alone would: one with none selected out runs whole, with no -run
+  # pattern, and one with tests selected out gets a pattern of its own
+  # selected tests, not of the module's other packages'.
+  selectedRunPatternCheck(ws: Workspace!): Void @check {
+    let runFlag = "import (\"flag\"; \"testing\")\nfunc runPattern(t *testing.T, want string) { if got := flag.Lookup(\"test.run\").Value.String(); got != want { t.Fatalf(\"-test.run is %q, want %q\", got, want) } }\n"
+    let fixture = directory
+      .withNewFile("m/go.mod", "module example.com/m\n\ngo 1.26.1\n")
+      .withNewFile("m/whole/whole_test.go", "package whole\n" + runFlag + "func TestFoo(t *testing.T) { runPattern(t, \"\") }\nfunc TestBar(t *testing.T) {}\n")
+      .withNewFile("m/narrowed/narrowed_test.go", "package narrowed\n" + runFlag + "func TestFoo(t *testing.T) { runPattern(t, \"^(TestFoo)$\") }\nfunc TestOther(t *testing.T) { t.Fatal(\"excluded test ran\") }\n")
+    selectedCheck(ws, fixture, ["--go-test=TestFoo", "--go-test=TestBar"], passed: 3)
+  }
+
   selectedEmptyPackageCheck(ws: Workspace!): Void @check {
     let fixture = selectionFixture
       .withNewFile("m1/p2/tests_test.go", "package p2\nimport \"testing\"\nfunc TestUnselected(t *testing.T) {}\n")
@@ -3353,6 +3968,12 @@ type GoDev {
       raced.get(key: "c").tests.keys == ["TestBuilt", "TestCgo", "TestNewerGo", "TestRace"],
       "discovery did not follow -race's build tag",
     )
+    # On the default image -race brings the compiler, and with it cgo.
+    let racedDefault = go(version: "1.26.1", goflags: "-race").module(fixture, "c").packages(fixture)
+    assert(
+      racedDefault.get(key: "c").tests.keys == ["TestBuilt", "TestCgo", "TestNewerGo", "TestRace"],
+      "discovery on the default image did not follow -race's build tag and cgo",
+    )
     # With no Go release or cgo named, GOFLAGS comes from the base's
     # environment, and the base's go, which isn't on this base's PATH, never
     # runs.
@@ -3391,7 +4012,7 @@ type GoDev {
   lists each package's tests in file and source order.
   """
   catalogueIndexCheck(ws: Workspace!): Void @check {
-    let tool = go(version: "1.26.1")
+    let tool = go(version: "1.26.1", test: ["**"])
     let root = "testdata/go-module-with-testdata"
     let packages = tool.module(ws, root).packages(ws)
     let indexed = packages.get(key: root).tests.keys

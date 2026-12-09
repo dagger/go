@@ -1,9 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"reflect"
+	"sort"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"dagger/gobuild/internal/dagger"
 )
@@ -199,7 +204,7 @@ func TestPlanDirsOf(t *testing.T) {
 			},
 		},
 	}
-	got, _ := planDirsOf(src, []string{"cmd"}, byPath, pkgs)
+	got, _ := planDirsOf(src, []string{"cmd"}, providerIndex{byPath: byPath}, pkgs)
 	want := planDirs{
 		src:  []string{"cmd", "lib", "sub/inner"},
 		mods: []string{"github.com/dep/x@v1.0.0", "github.com/dep/x@v1.0.0/win"},
@@ -260,7 +265,7 @@ func TestPlanDirsOfReplace(t *testing.T) {
 
 // planSrcDirs is the source directories planDirsOf reaches from pkgDir.
 func planSrcDirs(src sourceImports, pkgDir string) []string {
-	dirs, _ := planDirsOf(src, []string{pkgDir}, nil, nil)
+	dirs, _ := planDirsOf(src, []string{pkgDir}, providerIndex{}, nil)
 	return dirs.src
 }
 
@@ -326,9 +331,9 @@ func TestPlanDirsOfOutside(t *testing.T) {
 			dirs: map[string]string{"github.com/dep/z/zz": "github.com/dep/z@v1.0.0/zz"},
 		},
 	}
-	want, _ := planDirsOf(src, []string{"cmd"}, byPath, pkgs)
+	want, _ := planDirsOf(src, []string{"cmd"}, providerIndex{byPath: byPath}, pkgs)
 	imports, plan, _ := src.outside("cmd")
-	called, followed := planDirsOf(sourceImports{pkgs: map[string][]string{".": imports}, all: map[string][]string{".": plan}}, []string{"."}, byPath, pkgs)
+	called, followed := planDirsOf(sourceImports{pkgs: map[string][]string{".": imports}, all: map[string][]string{".": plan}}, []string{"."}, providerIndex{byPath: byPath}, pkgs)
 	if !reflect.DeepEqual(called.mods, want.mods) {
 		t.Errorf("mods through the call = %q, want %q", called.mods, want.mods)
 	}
@@ -472,5 +477,363 @@ func TestSourceImportsMarks(t *testing.T) {
 		if len(src.mods) != 1 || src.mods[0] != (sourceModule{dir: ".", path: "example.com/m"}) {
 			t.Errorf("imports %s: modules %+v", mode, src.mods)
 		}
+	}
+}
+
+// The replacements the discovery reads are the main modules' and the go.work's,
+// by a module version, as "go mod edit -json" and "go work edit -json" print
+// them: a replacement by a directory is none, a quoted path or version is the
+// go command's to unquote, and what doesn't parse is left out.
+func TestParseModuleReplaces(t *testing.T) {
+	out := `{
+	"Module": {"Path": "example.com/app"},
+	"Go": "1.25",
+	"Require": null,
+	"Replace": [
+		{"Old": {"Path": "example.com/orig"}, "New": {"Path": "example.com/fork", "Version": "v1.0.0"}},
+		{"Old": {"Path": "example.com/pinned", "Version": "v1.2.3"}, "New": {"Path": "example.com/pinned-fork", "Version": "v2.0.0"}},
+		{"Old": {"Path": "example.com/dir"}, "New": {"Path": "./dir"}}
+	]
+}
+{
+	"Go": "1.25",
+	"Use": [{"DiskPath": "."}],
+	"Replace": [{"Old": {"Path": "example.com/worked"}, "New": {"Path": "example.com/work-fork", "Version": "v0.2.0"}}]
+}
+{"Module": {"Path": "example.com/other"}, "Replace": null}
+`
+	want := []moduleReplace{
+		{old: "example.com/orig", new: "example.com/fork", version: "v1.0.0"},
+		{old: "example.com/pinned", new: "example.com/pinned-fork", version: "v2.0.0"},
+		{old: "example.com/worked", new: "example.com/work-fork", version: "v0.2.0"},
+	}
+	if got := parseModuleReplaces(out); !reflect.DeepEqual(got, want) {
+		t.Errorf("parseModuleReplaces:\n got %+v\nwant %+v", got, want)
+	}
+	if got := parseModuleReplaces(out + "not json"); !reflect.DeepEqual(got, want) {
+		t.Errorf("parseModuleReplaces with what doesn't parse after them:\n got %+v\nwant %+v", got, want)
+	}
+	if got := parseModuleReplaces(""); len(got) != 0 {
+		t.Errorf("parseModuleReplaces of nothing = %+v, want none", got)
+	}
+}
+
+// A replacement of a module by a module version is the discovery's to read
+// when go.sum names a zip of the version, once each, in a stable order.
+func TestReplacementsIn(t *testing.T) {
+	replaces := []moduleReplace{
+		{old: "example.com/zeta", new: "example.com/zeta-fork", version: "v1.0.0"},
+		{old: "example.com/orig", new: "example.com/fork", version: "v1.0.0"},
+		{old: "example.com/orig", new: "example.com/fork", version: "v1.0.0"},
+		{old: "example.com/unsummed", new: "example.com/nosum", version: "v1.0.0"},
+		{old: "example.com/modonly", new: "example.com/modonly-fork", version: "v1.0.0"},
+	}
+	sums := parseGoSums([]string{
+		"example.com/fork v1.0.0 h1:fork=\nexample.com/fork v1.0.0/go.mod h1:forkmod=\n" +
+			"example.com/zeta-fork v1.0.0 h1:zeta=\n" +
+			"example.com/modonly-fork v1.0.0/go.mod h1:modonly=\n"})
+	want := []moduleReplace{
+		{old: "example.com/orig", new: "example.com/fork", version: "v1.0.0"},
+		{old: "example.com/zeta", new: "example.com/zeta-fork", version: "v1.0.0"},
+	}
+	got := replacementsIn(replaces, sums)
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("replacementsIn:\n got %+v\nwant %+v", got, want)
+	}
+	if back := parseReplaceArgs(replaceArgs(got)); !reflect.DeepEqual(back, want) {
+		t.Errorf("replacements through the discovery call's arguments:\n got %+v\nwant %+v", back, want)
+	}
+	if none := replacementsIn(replaces, nil); len(none) != 0 {
+		t.Errorf("replacementsIn without go.sum entries = %+v, want none", none)
+	}
+}
+
+// forkReplaces is the replacement of example.com/orig by a fork, as go.sum
+// names it.
+var forkReplaces = []moduleReplace{{old: "example.com/orig", new: "example.com/fork", version: "v1.0.0"}}
+
+// renamedFixture is a source that imports a module a go.mod replaces with a
+// fork, as go.sum names it, and the module its fork imports a package of that
+// nothing else imports.
+func renamedFixture(t *testing.T, replaces []moduleReplace) (src sourceImports, index providerIndex, pkgs map[string]modulePackages) {
+	t.Helper()
+	tg := newTarget("linux\namd64\n0\ngo1.27.3\n", nil)
+	src = parseSourceImports(tg, "mod . example.com/app\n"+
+		".\tmain.go\t-\texample.com/orig example.com/util/sub\n")
+	sums := parseGoSums([]string{
+		"example.com/fork v1.0.0 h1:fork=\nexample.com/util v1.0.0 h1:util=\n" +
+			// Another go.mod of the source may use the module itself.
+			"example.com/orig v1.5.0 h1:orig=\n"})
+	byPath := map[string][]sumEntry{}
+	for _, e := range sums {
+		byPath[e.path] = append(byPath[e.path], e)
+	}
+	replaced, aliases := replacedBy(sums, replacementsIn(replaces, sums))
+	index = providerIndex{byPath: byPath, replaced: replaced}
+	pkgs = map[string]modulePackages{}
+	for _, c := range []struct {
+		e    sumEntry
+		list string
+	}{
+		{sumEntry{path: "example.com/fork", version: "v1.0.0"},
+			"example.com/fork@v1.0.0\torig.go\t-\texample.com/util example.com/orig/inner\n" +
+				"example.com/fork@v1.0.0/inner\tinner.go\t-\t\n" +
+				"example.com/fork@v1.0.0/unread\tunread.go\t-\texample.com/unread\n"},
+		{sumEntry{path: "example.com/util", version: "v1.0.0"},
+			"example.com/util@v1.0.0\tutil.go\t-\t\nexample.com/util@v1.0.0/sub\tsub.go\t-\t\n"},
+	} {
+		_, named := packagesOf(tg, c.e, aliases[moduleDirName(c.e)], c.list)
+		for key, p := range named {
+			pkgs[key] = p
+		}
+	}
+	return src, index, pkgs
+}
+
+// A package of a replaced module is the fork's, found by the replaced
+// module's path, and the fork's imports are followed to the directories a plan
+// reads, the root package of a module the source imports only a subpackage of
+// among them; a package of the fork nothing imports is left out. The replaced
+// module's own go.sum entries stay providers beside the fork's.
+func TestPlanDirsOfRenamedReplace(t *testing.T) {
+	src, index, pkgs := renamedFixture(t, forkReplaces)
+	got, _ := planDirsOf(src, []string{"."}, index, pkgs)
+	want := []string{"example.com/fork@v1.0.0", "example.com/fork@v1.0.0/inner", "example.com/util@v1.0.0", "example.com/util@v1.0.0/sub"}
+	if !reflect.DeepEqual(got.mods, want) {
+		t.Errorf("planDirsOf mods:\n got %q\nwant %q", got.mods, want)
+	}
+	var paths []string
+	for _, e := range index.providers("example.com/orig") {
+		paths = append(paths, e.path+"@"+e.version)
+	}
+	if want := []string{"example.com/orig@v1.5.0", "example.com/fork@v1.0.0"}; !reflect.DeepEqual(paths, want) {
+		t.Errorf("providers of example.com/orig = %q, want %q", paths, want)
+	}
+	if own := pkgs["example.com/fork@v1.0.0"]; own.dirs["example.com/fork/inner"] != "example.com/fork@v1.0.0/inner" {
+		t.Errorf("the fork's packages by its own path = %v, want example.com/fork/inner", own.dirs)
+	}
+	if as := pkgs["example.com/fork@v1.0.0 as example.com/orig"]; as.dirs["example.com/orig/inner"] != "example.com/fork@v1.0.0/inner" {
+		t.Errorf("the fork's packages by the replaced module's path = %v, want example.com/orig/inner", as.dirs)
+	}
+}
+
+// A replace that names a version of the replaced module applies to that
+// version alone, which the build can't tell, so it is followed for every one:
+// a build follows more of the module cache than the go command does for a
+// version it doesn't apply to, and no less than it does for one it does.
+func TestPlanDirsOfRenamedReplaceVersion(t *testing.T) {
+	src, index, pkgs := renamedFixture(t, forkReplaces)
+	with, _ := planDirsOf(src, []string{"."}, index, pkgs)
+	src, index, pkgs = renamedFixture(t, nil)
+	without, _ := planDirsOf(src, []string{"."}, index, pkgs)
+	for _, dir := range without.mods {
+		if !slicesContain(with.mods, dir) {
+			t.Errorf("the replace plans %q fewer than without: %q", dir, with.mods)
+		}
+	}
+	if len(with.mods) <= len(without.mods) {
+		t.Errorf("planDirsOf mods with the replace = %q, without = %q, want more with it", with.mods, without.mods)
+	}
+}
+
+// A replace of a module the build doesn't require, which the go command
+// ignores, puts its replacement beside the module that provides the package
+// without it, not in its place: a module nested in another by path, replaced
+// but not required, leaves its parent's package where the go command finds
+// it.
+func TestProvidersReplacedNestedModule(t *testing.T) {
+	tg := newTarget("linux\namd64\n0\ngo1.27.3\n", nil)
+	src := parseSourceImports(tg, "mod . example.com/app\n"+
+		".\tmain.go\t-\texample.com/lib example.com/lib/sub/pkg\n")
+	sums := parseGoSums([]string{"example.com/lib v1.0.0 h1:lib=\nexample.com/fork v1.0.0 h1:fork=\n"})
+	byPath := map[string][]sumEntry{}
+	for _, e := range sums {
+		byPath[e.path] = append(byPath[e.path], e)
+	}
+	replaces := []moduleReplace{{old: "example.com/lib/sub", new: "example.com/fork", version: "v1.0.0"}}
+	replaced, aliases := replacedBy(sums, replacementsIn(replaces, sums))
+	index := providerIndex{byPath: byPath, replaced: replaced}
+	pkgs := map[string]modulePackages{}
+	for _, c := range []struct {
+		e    sumEntry
+		list string
+	}{
+		{sumEntry{path: "example.com/lib", version: "v1.0.0"},
+			"example.com/lib@v1.0.0\tlib.go\t-\t\nexample.com/lib@v1.0.0/sub/pkg\tpkg.go\t-\t\n"},
+		// The fork has no such package.
+		{sumEntry{path: "example.com/fork", version: "v1.0.0"}, "example.com/fork@v1.0.0\tfork.go\t-\t\n"},
+	} {
+		_, named := packagesOf(tg, c.e, aliases[moduleDirName(c.e)], c.list)
+		for key, p := range named {
+			pkgs[key] = p
+		}
+	}
+	got, _ := planDirsOf(src, []string{"."}, index, pkgs)
+	want := []string{"example.com/lib@v1.0.0", "example.com/lib@v1.0.0/sub/pkg"}
+	if !reflect.DeepEqual(got.mods, want) {
+		t.Errorf("planDirsOf mods:\n got %q\nwant %q", got.mods, want)
+	}
+	var paths []string
+	for _, e := range index.providers("example.com/lib/sub/pkg") {
+		paths = append(paths, e.path)
+	}
+	if want := []string{"example.com/lib", "example.com/fork"}; !reflect.DeepEqual(paths, want) {
+		t.Errorf("providers of example.com/lib/sub/pkg = %q, want the parent module and the fork %q", paths, want)
+	}
+}
+
+// A fork whose path is nested under the path it replaces has a package of the
+// replaced module in a directory of its own module that another of its
+// packages is imported from by its own path: both are followed, whichever the
+// go command picks, and the same ones every time.
+func TestPlanDirsOfNestedReplacement(t *testing.T) {
+	tg := newTarget("linux\namd64\n0\ngo1.27.3\n", nil)
+	src := parseSourceImports(tg, "mod . example.com/app\n"+
+		".\tmain.go\t-\texample.com/lib/fork\n")
+	sums := parseGoSums([]string{"example.com/lib/fork v1.0.0 h1:fork=\n"})
+	byPath := map[string][]sumEntry{}
+	for _, e := range sums {
+		byPath[e.path] = append(byPath[e.path], e)
+	}
+	replaces := []moduleReplace{{old: "example.com/lib", new: "example.com/lib/fork", version: "v1.0.0"}}
+	replaced, aliases := replacedBy(sums, replacementsIn(replaces, sums))
+	index := providerIndex{byPath: byPath, replaced: replaced}
+	// The zip holds a package at its root, and one in fork/.
+	fork := sumEntry{path: "example.com/lib/fork", version: "v1.0.0"}
+	list := "example.com/lib/fork@v1.0.0\troot.go\t-\t\nexample.com/lib/fork@v1.0.0/fork\tsub.go\t-\t\n"
+	// Map order decides which was read last, so more than once.
+	for i := 0; i < 20; i++ {
+		_, pkgs := packagesOf(tg, fork, aliases[moduleDirName(fork)], list)
+		got, _ := planDirsOf(src, []string{"."}, index, pkgs)
+		want := []string{"example.com/lib/fork@v1.0.0", "example.com/lib/fork@v1.0.0/fork"}
+		if !reflect.DeepEqual(got.mods, want) {
+			t.Fatalf("planDirsOf mods:\n got %q\nwant %q", got.mods, want)
+		}
+	}
+}
+
+// reachFixture is what reach reads of a source that imports example.com/lib,
+// which the go.sum's lib@v1.1.0 provides and a retained replace of
+// example.com/lib v1.0.0 by example.com/fork, as go.sum names it, does too, as
+// far as the go.sum goes. load is what each module version's download
+// gives, by its directory name: its plan pack's list of its Go files'
+// imports, or an error for a zip no proxy serves.
+func reachFixture(t *testing.T, load map[string]string, wait func(name string)) (*downloader, sourceImports, providerIndex, map[string][]string) {
+	t.Helper()
+	tg := newTarget("linux\namd64\n0\ngo1.27.3\n", nil)
+	src := parseSourceImports(tg, "mod . example.com/app\n"+
+		".\tmain.go\t-\texample.com/lib\n")
+	sums := parseGoSums([]string{
+		"example.com/lib v1.1.0 h1:lib=\nexample.com/fork v1.0.0 h1:fork=\n" +
+			"example.com/mid v1.0.0 h1:mid=\nexample.com/olddep v1.0.0 h1:olddep=\n"})
+	byPath := map[string][]sumEntry{}
+	for _, e := range sums {
+		byPath[e.path] = append(byPath[e.path], e)
+	}
+	replaced, aliases := replacedBy(sums, replacementsIn([]moduleReplace{{old: "example.com/lib", new: "example.com/fork", version: "v1.0.0"}}, sums))
+	d := &downloader{target: tg, sums: sums, load: func(ctx context.Context, e sumEntry) (*dagger.Directory, string, error) {
+		name := moduleDirName(e)
+		if wait != nil {
+			wait(name)
+		}
+		list, ok := load[name]
+		if !ok {
+			return nil, "", errors.New("not served: " + name)
+		}
+		return nil, list, nil
+	}}
+	return d, src, providerIndex{byPath: byPath, replaced: replaced}, aliases
+}
+
+func moduleNames(modules map[string]*module) []string {
+	var names []string
+	for name := range modules {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+// A replace of a version the build doesn't select is ignored by the go command,
+// which fetches neither the fork nor what the fork imports: so a module only
+// the fork's packages import, directly or through another module, whose zip is
+// not served, is dropped and the build goes on, as it does for the fork whose
+// zip is not served.
+func TestReachInactiveReplacement(t *testing.T) {
+	forkImports := "example.com/fork@v1.0.0\tfork.go\t-\texample.com/olddep\n"
+	for name, c := range map[string]struct {
+		load map[string]string
+		want []string
+	}{
+		"fork not served": {
+			load: map[string]string{"example.com/lib@v1.1.0": "example.com/lib@v1.1.0\tlib.go\t-\t\n"},
+			want: []string{"example.com/lib@v1.1.0"},
+		},
+		"fork imports a module not served": {
+			load: map[string]string{
+				"example.com/lib@v1.1.0":  "example.com/lib@v1.1.0\tlib.go\t-\t\n",
+				"example.com/fork@v1.0.0": forkImports,
+			},
+			want: []string{"example.com/fork@v1.0.0", "example.com/lib@v1.1.0"},
+		},
+		"through another module": {
+			load: map[string]string{
+				"example.com/lib@v1.1.0":  "example.com/lib@v1.1.0\tlib.go\t-\t\n",
+				"example.com/fork@v1.0.0": "example.com/fork@v1.0.0\tfork.go\t-\texample.com/mid\n",
+				"example.com/mid@v1.0.0":  "example.com/mid@v1.0.0\tmid.go\t-\texample.com/olddep\n",
+			},
+			want: []string{"example.com/fork@v1.0.0", "example.com/lib@v1.1.0", "example.com/mid@v1.0.0"},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d, src, index, aliases := reachFixture(t, c.load, nil)
+			modules, _, err := d.reach(context.Background(), src, []string{"."}, index, aliases)
+			if err != nil {
+				t.Fatalf("reach: %v", err)
+			}
+			if got := moduleNames(modules); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("reach modules:\n got %q\nwant %q", got, c.want)
+			}
+		})
+	}
+}
+
+// A module a path that follows no replacement reaches is required, whether
+// that path or one through a replacement reaches it first, and its failure
+// fails reach.
+func TestReachRequiredAfterReplacement(t *testing.T) {
+	load := map[string]string{
+		// The go.sum module and the fork both import olddep, the first through
+		// mid.
+		"example.com/lib@v1.1.0":  "example.com/lib@v1.1.0\tlib.go\t-\texample.com/mid\n",
+		"example.com/fork@v1.0.0": "example.com/fork@v1.0.0\tfork.go\t-\texample.com/olddep\n",
+		"example.com/mid@v1.0.0":  "example.com/mid@v1.0.0\tmid.go\t-\texample.com/olddep\n",
+	}
+	for name, c := range map[string]struct{ first, second string }{
+		"replacement first": {first: "example.com/fork@v1.0.0", second: "example.com/mid@v1.0.0"},
+		"required first":    {first: "example.com/mid@v1.0.0", second: "example.com/fork@v1.0.0"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			// The second path's download waits until olddep's is asked for,
+			// by the first path's, so the order is the one named.
+			asked := make(chan struct{})
+			var once sync.Once
+			d, src, index, aliases := reachFixture(t, load, func(name string) {
+				switch name {
+				case "example.com/olddep@v1.0.0":
+					once.Do(func() { close(asked) })
+				case c.second:
+					select {
+					case <-asked:
+					case <-time.After(10 * time.Second):
+						t.Errorf("%s: olddep was not asked for", name)
+					}
+				}
+			})
+			_, _, err := d.reach(context.Background(), src, []string{"."}, index, aliases)
+			if err == nil || !strings.Contains(err.Error(), "example.com/olddep@v1.0.0") {
+				t.Errorf("reach error = %v, want olddep's, which a path that follows no replacement reaches", err)
+			}
+		})
 	}
 }

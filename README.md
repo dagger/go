@@ -1,7 +1,7 @@
 > This Go module requires Dagger v1.0.0-beta.22 or later for selected collection
 > arguments on checks.
-> Each test receives the filtered package collection and passes it directly to
-> the shared module runner. No self API call or Dang import aliases are needed.
+> Each test receives the filtered package collection and reads its result from
+> its package's own run. No self API call or Dang import aliases are needed.
 
 # go
 
@@ -37,10 +37,12 @@ do not install it to get checks.
 
 ## Scoping
 
-`go` discovers **every** Go module in the workspace, so a repository with test
-fixtures or a vendored copy of some source will have those checked too. The
-linters discover every project — every directory holding their configuration
-file — which a fixture can have too. Say which roots you mean in `dagger.toml`:
+`go` discovers **every** Go module in the workspace, and builds and generates in
+each. It tests the modules `go test ./...` walks into: not those under a
+directory named `testdata` or `vendor`, or starting with `.` or `_`, below the
+directory you run `dagger` from. The linters discover every project — every
+directory holding their configuration file — which a fixture can have too. Say
+which roots you mean in `dagger.toml`:
 
 ```toml
 [modules.golangci-lint.settings]
@@ -53,6 +55,14 @@ mean all of them; `["!**"]` means none. Other glob shapes are not interpreted.
 `go` spells its two as `test` and `generate` rather than `lint`. Its `build`
 setting uses the same rules, but selects main packages, by their directory
 within each module or by their workspace path.
+
+`test` also takes `./...`, its default: the modules `go test ./...` walks into.
+Only the path elements below the directory you run `dagger` from count, as for
+`go test ./...`: run from `testdata/x` or `.github/tool`, that module is
+tested. A name selects its path whatever it is called, so `["./...",
+".github/tool"]` adds one hidden module, and `["**"]` tests every module. A list
+of only exclusions starts from `./...`: `["!docs"]` is the default without
+`docs`.
 
 ## The modules
 
@@ -99,9 +109,21 @@ select checks in other modules. Build and module-level helpers still receive Wor
 `base` must carry a Go toolchain and any C/C++ dependencies the modules need.
 otelgotest is installed into it unless it already has one. It supplies its own
 toolchain, so `version` is ignored alongside it and recorded in `warnings`.
+A `base` whose user is not root works: the build's own steps run as root, and
+each package's tests run as the base's user. With no `base`, tests run as an
+ordinary user, as on a laptop or a GitHub runner: `runner`, uid and gid 1001,
+with `HOME=/home/runner` and the source it runs in copied owned by that user,
+so that a test can write beside its files. The builds still run as root, and a
+custom `base` keeps the user it is set to, root included.
 
 `goflags` is passed as-is, e.g. `-tags=extended,withdeploy`. Flags that take a
 value must use the `-flag=value` form, as Go requires inside `GOFLAGS`.
+
+The default image has no C compiler, and `-race` needs cgo. When `goflags` asks
+for `-race`, the default image's containers get one (Alpine's `build-base`); so
+do the builds when `buildFlags` does, which `go test` does not read. The last
+`-race`, `--race` or `-race=<bool>` decides, as for Go. Nothing else changes,
+and a custom `base` brings the compiler it needs.
 
 `mountPath` defaults to `/src`, whatever the workspace is called, so the same
 source builds once whichever directory or repository name it comes from. Set it
@@ -149,31 +171,46 @@ narrow it.
 
 #### Tests
 
-Each selected test has its own check. All checks in a Go module call the same
-helper, which runs one `otelgotest -json` command and returns a shared report.
-The engine deduplicates identical container operations. Separate modules use
-separate commands and their own toolchains.
+Each selected test has its own check. A check asks its package, taken from
+the selected packages, for `testResults`: that package's test binary, run once
+under `otelgotest -json`, with a report of its selected tests, and reads its
+own result from them. On an engine that passes a module's own objects to its
+functions by ID, every check of a package asks for the same results, which the
+engine makes once and shares, so the engine requests a check makes don't grow
+with its module. On an engine that doesn't, each check plans its package's run
+itself, and the engine runs its commands once. A package's run builds its test
+binary together with those of the module's other selected packages that have
+tests, in one call that every package of the selection shares, and then runs
+only its own binary. It reads the other packages' directories from the
+selection. Separate modules use separate commands and their own toolchains.
 
-The shared run streams its JSON report through an indexer once. Each check reads
-one bounded result file, so total report size is independent of `File.contents`
-limits. Failure messages retain the last 32 KiB of each diagnostic stream and
-mark truncated output; the full report remains in the shared execution container.
+The package's run streams its JSON report through an indexer once. Each check
+reads one result file, so total report size is independent of `File.contents`
+limits. A test's failure message keeps the last 32 KiB of each diagnostic
+stream and marks truncated output; the full report remains in the package's
+execution container. A package that fails to build gives each of its selected
+tests the build's diagnostic instead.
 
-The helper reads the filtered package and test collections. The command names
-only the packages that hold a selected test, so the module's other packages do
-not run. A partial selection adds an anchored `-run` pattern; with no keys
-removed there is none. A test name in two packages selects both; `--go-package`
+The checks read the filtered package and test collections. Only the packages
+that hold a selected test build and run, so the module's other packages do
+not. Their test binaries are normally built together in one call for the
+module, as `go test` builds the packages on its command line, and a package's
+tests start once that call has given every package its binary or its build
+failure. With gccgo, or when the call fails as a whole, as when a package can't
+load, each package is built alone. A package with tests selected out gets an
+anchored `-run` pattern of its own selected tests; a package with none selected
+out runs whole. A test name in two packages selects both; `--go-package`
 narrows that selection.
 
 A failed test fails its own check. A package that fails to build fails its selected
 tests. Failed `TestMain` setup or teardown and failures from undiscovered tests
 also fail that package's selected checks. A selected test that did not run
-fails, saying so: one in a package that passed without it, one after the
-failure that stopped its package, as `-failfast` does, or one in a package
-`-failfast` never started after another failed. Test failure messages
-include subtest output. Otherwise, passing tests in other packages still pass.
-Logs and test spans belong to the check that starts the shared command; other
-checks share its result.
+fails, saying so: one in a package that passed without it, or one after the
+failure that stopped its package, as `-failfast` does. Each package runs its
+own binary, so a failure in one package doesn't stop another's tests. Test
+failure messages include subtest output. Otherwise, passing tests in other
+packages still pass. Logs and test spans belong to the check that starts its
+package's run; the package's other checks share its result.
 
 `GoTests.test` remains a manual package helper, without a check marker. It does
 not replace individual checks. There is no `.batch` namespace.
@@ -183,9 +220,10 @@ Test names come from searching the package's `_test.go` files for
 `func ExampleXxx()`, so listing them runs no tests: only the shared source
 scan and, with a custom `base`, one `go env` in it. A file counts when Go's
 build rules accept it for the engine's platform with the build tags of
-`goflags` (and `-race`'s), the Go version and no cgo, the settings the default
-containers run tests with. With a custom `base`, they are the toolchain, cgo
-and `GOFLAGS` its own `go env` reports, read once; a base that lets Go switch
+`goflags` (and `-race`'s), the Go version and no cgo unless `-race` adds a
+compiler, the settings the default containers run tests with. With a custom
+`base`, they are the toolchain, cgo and `GOFLAGS` its own `go env` reports,
+read once; a base that lets Go switch
 to a newer toolchain for a module can still run tests constrained to that newer
 release unlisted. An example counts only with an output comment, as `go test`
 runs no other.
@@ -226,7 +264,9 @@ every main package in the modules under `vendor`.
 `buildFlags` are passed to `go build` as separate arguments, after `goflags`
 has applied through `GOFLAGS`, so a value may contain spaces:
 `["-trimpath", "-ldflags=-s -w -X main.version=dev"]`. Tests and `go generate`
-never see them. Every package in every module gets the same flags.
+never see them. Every package in every module gets the same flags. `-v`, here
+or in `GOFLAGS`, is accepted and builds the same: its package names are not
+printed.
 
 #### Platforms
 
@@ -502,7 +542,9 @@ you can act on. The scan catches the same fault and says
 `replace` points at the line that declares it.
 
 **Scan flags mean what they say.** A bare scan follows `go:embed` and local
-`replace` directives. `--test` also follows `go:test:include`, and `--generate`
+`replace` directives, and the modules of a `go.work` that the modules it has
+reached import, as the go command resolves them without a `replace`. `--test`
+also follows `go:test:include`, and `--generate`
 also follows `go:generate:include` and the modules a `go:generate go -C`
 reaches. A lint run asks for neither, because golangci-lint and Staticcheck
 type check the code rather than run it.

@@ -115,7 +115,10 @@ func subset(src, out, list string, opts ...string) error {
 // which may embed any file below it, every file stays, the Go files emptied,
 // as does any file that isn't Go, which a C include may name. Without
 // tests, a test file stays only there: a build without tests compiles none.
-// Without dirs, every file stays.
+// A file a symlink that stays leads to stays too, whole, wherever it is: the
+// go command opens every Go file of a package it loads, a symlinked test
+// file included, and fails the build when the link leads to nothing. Without
+// dirs, every file stays.
 func planFiles(files []packFile, dirs []string, tests bool) ([]packFile, error) {
 	if len(dirs) == 0 {
 		return files, nil
@@ -139,19 +142,21 @@ func planFiles(files []packFile, dirs []string, tests bool) ([]packFile, error) 
 			embeds[dir] = true
 		}
 	}
-	linked, absolute := linkTargets(files)
+	keep := func(rel string) bool { return keepFile(rel, read, embeds, tests) }
+	linked, absolute := linkTargets(files, keep)
 	kept := files[:0]
 	for _, f := range files {
-		if !keepFile(f.rel, read, embeds, tests) {
+		if !keep(f.rel) && !linked[f.rel] {
 			continue
 		}
-		// A Go file in no directory the plan reads is kept only because a
+		// A Go file in no directory the plan reads is kept because a
 		// //go:embed pattern above it may match it, by its name: the plan
 		// reads nothing of it, so it is written empty, and a change to it
-		// leaves what the plan reads as it was. One a symlink leads to is
-		// kept whole: a package the plan reads may hold the link as a
-		// source file. A pack with an absolute symlink, which leads where
-		// the source is mounted, keeps every file whole.
+		// leaves what the plan reads as it was. One a symlink that stays
+		// leads to is kept whole, wherever it is: a package the plan reads
+		// may hold the link as a source file, which the go command opens. A
+		// pack with an absolute symlink, which leads where the source is
+		// mounted, keeps every file whole.
 		if strings.HasSuffix(f.rel, ".go") && !read[filepath.Dir(f.rel)] && f.mode.IsRegular() && !linked[f.rel] && !absolute {
 			f.data = nil
 		}
@@ -161,9 +166,11 @@ func planFiles(files []packFile, dirs []string, tests bool) ([]packFile, error) 
 }
 
 // linkTargets is the files of a pack that its relative symlinks lead to,
-// through chains of them, by their paths in the pack, and whether it holds
-// an absolute symlink, whose target depends on where the pack is unpacked.
-func linkTargets(files []packFile) (map[string]bool, bool) {
+// through chains of them, by their paths in the pack, for the links keep
+// reports as staying: a chain's other links lead on too, whether they stay or
+// not. It also reports whether the pack holds an absolute symlink, whose
+// target depends on where the pack is unpacked.
+func linkTargets(files []packFile, keep func(rel string) bool) (map[string]bool, bool) {
 	links := map[string]string{}
 	absolute := false
 	for _, f := range files {
@@ -177,7 +184,10 @@ func linkTargets(files []packFile) (map[string]bool, bool) {
 		links[f.rel] = filepath.Join(filepath.Dir(f.rel), string(f.data))
 	}
 	targets := map[string]bool{}
-	for _, t := range links {
+	for rel, t := range links {
+		if !keep(rel) {
+			continue
+		}
 		for i := 0; i < 40 && !targets[t]; i++ {
 			targets[t] = true
 			next, ok := links[t]
@@ -319,6 +329,44 @@ func writeFile(f packFile, dirs *sync.Map) error {
 		return os.Symlink(string(f.data), f.path)
 	}
 	return os.WriteFile(f.path, f.data, f.mode)
+}
+
+// symlinks prints a line for each symlink named like a Go file under dir: its
+// path relative to dir and, tab-separated, each path it leads to, through
+// chains of symlinks. A link that names an absolute path or one outside dir
+// leads on no further, and a link that leads to nothing leads to its target
+// all the same. A package's exec reads the Go files it compiles from a
+// directory of its own, so a file that is a link leads to nothing there
+// unless that holds what it leads to too.
+func symlinks(dir string) error {
+	w := bufio.NewWriter(os.Stdout)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || d.Type()&fs.ModeSymlink == 0 {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		w.WriteString(filepath.ToSlash(rel))
+		for cur, i := rel, 0; i < 40; i++ {
+			target, err := os.Readlink(filepath.Join(dir, cur))
+			if err != nil || filepath.IsAbs(target) {
+				break
+			}
+			next := filepath.Join(filepath.Dir(cur), target)
+			if next == ".." || strings.HasPrefix(next, ".."+string(filepath.Separator)) {
+				break
+			}
+			w.WriteString("\t" + filepath.ToSlash(next))
+			cur = next
+		}
+		return w.WriteByte('\n')
+	})
+	if err != nil {
+		return err
+	}
+	return w.Flush()
 }
 
 // sizes prints a line "<size> <path>" for each Go file under dir, the path
@@ -1018,63 +1066,36 @@ func importLine(rel string, src []byte) string {
 // read beyond its directory's Go files; and as "name<tab><dir><tab><package
 // name>" for each package name its Go files declare, or "unparsed <dir>"
 // when one's header doesn't parse.
+//
+// A Go file that is a symlink in the pack is listed as the file it leads to,
+// under its own directory and name, when the pack holds that file (linkData):
+// the go command reads the target's imports, build constraint, package name
+// and embeds as the link's package's. One that leads to nothing the pack
+// holds has no content here, so its directory is "unparsed".
 func importsOfPack(pack string, tests bool) error {
-	in, err := os.Open(pack)
+	entries, _, err := readPack(pack, "")
 	if err != nil {
 		return err
 	}
-	defer in.Close()
-	r := bufio.NewReader(in)
-	line := func() (string, error) {
-		s, err := r.ReadString('\n')
-		return strings.TrimSuffix(s, "\n"), err
-	}
-	if magic, err := line(); err != nil || magic != "gohdr 1" {
-		return fmt.Errorf("not a gohdr pack")
-	}
+	var index map[string]packFile
 	var files []string
 	var mods []string
 	marks := map[string]bool{}
-	for {
-		rel, err := line()
-		if err == io.EOF && rel == "" {
-			break
-		}
-		if err != nil {
-			return err
-		}
-		modeStr, err := line()
-		if err != nil {
-			return err
-		}
-		mode, err := strconv.ParseUint(modeStr, 8, 32)
-		if err != nil {
-			return err
-		}
-		sizeStr, err := line()
-		if err != nil {
-			return err
-		}
-		size, err := strconv.Atoi(sizeStr)
-		if err != nil {
-			return err
-		}
-		data := make([]byte, size+1)
-		if _, err := io.ReadFull(r, data); err != nil {
-			return err
-		}
+	for _, e := range entries {
+		rel, data := e.rel, e.data
 		dir := filepath.ToSlash(filepath.Dir(rel))
-		if fs.FileMode(mode)&fs.ModeSymlink != 0 {
+		isLink := e.mode&fs.ModeSymlink != 0
+		if isLink {
 			marks["link "+dir] = true
 		}
 		if base := filepath.Base(rel); base == "go.mod" || base == "go.work" {
-			for _, l := range strings.Split(string(data[:size]), "\n") {
+			for _, l := range strings.Split(string(data), "\n") {
 				if f := strings.Fields(l); len(f) >= 2 && f[0] == "module" {
 					mods = append(mods, "mod "+dir+" "+strings.Trim(f[1], "\""))
 					break
 				}
 			}
-			for _, r := range replaceDirs(string(data[:size])) {
+			for _, r := range replaceDirs(string(data)) {
 				mods = append(mods, "repl "+filepath.ToSlash(filepath.Clean(filepath.Join(dir, r[1])))+" "+r[0])
 			}
 			continue
@@ -1082,11 +1103,22 @@ func importsOfPack(pack string, tests bool) error {
 		if !strings.HasSuffix(rel, ".go") || (!tests && strings.HasSuffix(rel, "_test.go")) {
 			continue
 		}
-		files = append(files, importLine(rel, data[:size]))
-		if bytes.Contains(data[:size], []byte("//go:embed")) {
+		if isLink {
+			if index == nil {
+				index = make(map[string]packFile, len(entries))
+				for _, p := range entries {
+					index[p.rel] = p
+				}
+			}
+			if target, ok := linkData(index, e); ok {
+				data = target
+			}
+		}
+		files = append(files, importLine(rel, data))
+		if bytes.Contains(data, []byte("//go:embed")) {
 			marks["embed "+dir] = true
 		}
-		if pkg, cgo, ok := packageInfo(rel, data[:size]); !ok {
+		if pkg, cgo, ok := packageInfo(rel, data); !ok {
 			marks["unparsed "+dir] = true
 		} else {
 			marks["name\t"+dir+"\t"+pkg] = true
@@ -1109,6 +1141,29 @@ func importsOfPack(pack string, tests bool) error {
 	_, err = os.Stdout.WriteString(b.String())
 	return err
 }
+
+// linkData is the content of the file the symlink in a pack leads to, through
+// chains of relative symlinks, by the paths of the pack's files (index); not
+// ok when a link in the chain is absolute or leads to a path the pack doesn't
+// hold, or the chain has more links than the system follows (maxLinks).
+func linkData(index map[string]packFile, link packFile) ([]byte, bool) {
+	cur := link
+	for hops := 0; cur.mode&fs.ModeSymlink != 0; hops++ {
+		if hops == maxLinks || filepath.IsAbs(string(cur.data)) {
+			return nil, false
+		}
+		next, ok := index[filepath.Join(filepath.Dir(cur.rel), string(cur.data))]
+		if !ok {
+			return nil, false
+		}
+		cur = next
+	}
+	return cur.data, true
+}
+
+// maxLinks is how many symlinks in a chain the system follows to a file: Linux
+// allows 40 and fails the 41st.
+const maxLinks = 40
 
 // replaceDirs is a go.mod's replacements of a module by a directory: each
 // replaced module path and the directory, relative to the go.mod's.
@@ -1238,12 +1293,14 @@ func main() {
 		err = weigh(args[1])
 	case len(args) == 2 && args[0] == "sizes":
 		err = sizes(args[1])
+	case len(args) == 2 && args[0] == "symlinks":
+		err = symlinks(args[1])
 	case len(args) == 2 && args[0] == "cc":
 		err = cc(args[1])
 	case len(args) == 3 && args[0] == "linkid":
 		err = linkID(args[1], args[2])
 	default:
-		err = fmt.Errorf("usage: gohdr unpack <pack> <dir> <list>, gohdr subset <pack> <out> <list>, gohdr weigh <plan>, gohdr sizes <dir>, gohdr cc <plan>, or gohdr linkid <importcfg> <salt>")
+		err = fmt.Errorf("usage: gohdr unpack <pack> <dir> <list>, gohdr subset <pack> <out> <list>, gohdr weigh <plan>, gohdr sizes <dir>, gohdr symlinks <dir>, gohdr cc <plan>, or gohdr linkid <importcfg> <salt>")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gohdr:", err)

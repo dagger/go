@@ -223,6 +223,16 @@ func (m *Gobuild) TestBinary(
 // package's directory, relative to workdir, named as go test -c names it,
 // e.g. "a/a.test". A package with no test files for the target, whose files
 // build constraints leave out, has none, as go test builds it none.
+//
+// A package whose build fails has no binary, and go test, which runs the
+// packages that build, reports it alone: its failure is in the file
+// failurePath names, and the other packages have their binaries. Only a
+// build's own failure is reported so,
+// a compile or link that exited non-zero, or the failure of a package that
+// imports one (result.buildFailure). Any other fails the call, as does a
+// failure of the set as a whole, such as a package that can't load: the
+// call's result is kept, and a failure that the next run may not have must
+// not be.
 func (m *Gobuild) TestBinaries(
 	ctx context.Context,
 	// The Go container to build in, as for Binary.
@@ -273,7 +283,7 @@ func setMember(ctx context.Context, m *Gobuild, base *dagger.Container, image st
 			if d != dir {
 				continue
 			}
-			results, err := t.walk(ctx, closure(t.blocks, t.links[i]))
+			results, err := t.walk(ctx, closure(t.blocks, t.links[i]), false)
 			if err != nil {
 				return nil, err
 			}
@@ -283,6 +293,16 @@ func setMember(ctx context.Context, m *Gobuild, base *dagger.Container, image st
 	return nil, fmt.Errorf("go test package %s: no test files for the target among its set's", pkg)
 }
 
+// failurePath is where the directory TestBinaries returns holds the build
+// failure of the package in the directory rel, relative to the module: a file
+// in a directory of its own, which no package can be. The packages go list
+// ./... matches are named by directories whose names don't start with a dot,
+// so no failure is a package's binary or in a package's directory, whatever
+// the package's name is.
+func failurePath(rel string) string {
+	return path.Join(".failures", rel, ".failure")
+}
+
 // runTests builds pkgs' test binaries from one plan, as TestBinaries does.
 func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string) (*dagger.Directory, error) {
 	out := core.NewDirectory()
@@ -290,18 +310,48 @@ func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image str
 	if err != nil || t == nil {
 		return out, err
 	}
-	results, err := t.walk(ctx, nil)
+	results, err := t.walk(ctx, nil, true)
 	if err != nil {
 		return nil, err
 	}
+	for _, e := range t.entries(results) {
+		if e.failure != nil {
+			out = out.WithNewFile(failurePath(e.rel), e.failure.Error())
+		} else {
+			out = out.WithFile(e.path, e.file)
+		}
+	}
+	return out, nil
+}
+
+// setEntry is one package's entry in the directory runTests returns: its
+// binary at path, or its build failure, to be written at failurePath(rel),
+// for the package in the directory rel, relative to the module.
+type setEntry struct {
+	rel     string
+	path    string
+	file    *dagger.File
+	failure error
+}
+
+// entries are the set's entries, one for each package that has test files
+// for the target, from the walk's results.
+func (t *testsPlan) entries(results map[string]*result) []setEntry {
+	entries := make([]setEntry, len(t.links))
 	for i, id := range t.links {
 		rel := "."
 		if t.dirs[i] != t.cwd {
 			rel = strings.TrimPrefix(t.dirs[i], t.cwd+"/")
 		}
-		out = out.WithFile(path.Join(rel, t.blocks[id].out), results[id].file)
+		e := setEntry{rel: rel, path: path.Join(rel, t.blocks[id].out)}
+		if r := results[id]; r.err != nil {
+			e.failure = r.err
+		} else {
+			e.file = r.file
+		}
+		entries[i] = e
 	}
-	return out, nil
+	return entries
 }
 
 // testsPlan is one plan of several packages' test binaries, which a set of
@@ -405,9 +455,12 @@ func planTestSet(ctx context.Context, m *Gobuild, base *dagger.Container, image 
 // walk builds the plan's packages, or with keep, only those it keeps, and
 // returns their results by block id. The dependency call and the test mains
 // are the whole plan's either way, so every walk of the plan shares them.
-func (t *testsPlan) walk(ctx context.Context, keep map[string]bool) (map[string]*result, error) {
+// With keepFailures, a package whose build failed has its failure in its
+// result instead of failing the walk (walker.keepFailures).
+func (t *testsPlan) walk(ctx context.Context, keep map[string]bool, keepFailures bool) (map[string]*result, error) {
 	return t.b.walk(ctx, t.blocks, t.p.weights, t.p.cc, t.p.goDirs, keep, func(w *walker) error {
 		w.testmain = t.b.testmains(ctx, t.headers, t.flags, t.ips, t.srcDirs, t.links)
+		w.keepFailures = keepFailures
 		return nil
 	})
 }
@@ -643,7 +696,9 @@ func archiveWalk(ctx context.Context, m *Gobuild, base *dagger.Container, image 
 	if len(packages) == 0 {
 		packages = []string{"./..."}
 	}
-	goCmd := shJoin(append(append(listCmd, flags...), packages...)) + " > /gobuild/list.json"
+	// -v=false last: go list -n, like go build -n, prints each package's name
+	// into the plan under -v, from flags or GOFLAGS (see plan).
+	goCmd := shJoin(append(append(append(listCmd, flags...), "-v=false"), packages...)) + " > /gobuild/list.json"
 	p, err := b.planWith(ctx, headers, goCmd, writeManifest)
 	if err != nil {
 		return nil, err
@@ -964,7 +1019,11 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 			}
 		}
 	}
-	sources := syncSources(ctx, b.src, nonGo, synced)
+	links, err := b.symlinks()
+	if err != nil {
+		return nil, fmt.Errorf("source symlinks: %w", withStderr(err))
+	}
+	sources := syncSources(ctx, b.src, nonGo, synced, links)
 	for _, bl := range blocks {
 		bl.addCFlags(cc)
 	}
@@ -983,7 +1042,6 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 		}
 	}
 	// A PGO profile is preprocessed first: every compile reads it.
-	var err error
 	for _, bl := range blocks {
 		if bl.isProfile {
 			if w.profile, err = b.profileStep(ctx, bl, blocks, mods); err != nil {
@@ -1015,7 +1073,7 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 func (b *build) profileStep(ctx context.Context, bl *block, blocks map[string]*block, mods *modules) (*profileOutput, error) {
 	ctr := b.base
 	if len(bl.srcFiles) > 0 {
-		srcDir, at := selected(b.src, bl.srcFiles)
+		srcDir, at := selected(b.src, bl.srcFiles, nil)
 		ctr = ctr.WithMountedDirectory(path.Join(b.roots.Src, at), srcDir, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true})
 	}
 	ctr, err := mods.mount(ctr, bl.modFiles)
@@ -1057,6 +1115,9 @@ type build struct {
 	// sums is the checksum of each downloaded module, by its directory name
 	// in the module cache.
 	sums map[string]string
+	// symlinks is the source's symlinks named like Go files, with what each
+	// leads to (parseSymlinks), listed once, on the first call.
+	symlinks func() (map[string][]string, error)
 	// planSrc and planMods list, a line each, the directories of the source
 	// and of the module cache whose Go files a plan unpacks (planDirs); nil
 	// for every one.
@@ -1096,7 +1157,15 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 	// source as the rest of this setup, which it doesn't depend on: it's
 	// made alongside it. An error shows again where the plan mounts it.
 	go planSource(source).Sync(ctx)
-	return setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags, true)
+	b, err := setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags, true)
+	if err != nil {
+		return nil, err
+	}
+	// Every build selects its packages' sources with the listing of the
+	// source's symlinks (walk), which it needs once the plan is made: it is
+	// read alongside the plan, from the source as it is.
+	go b.symlinks()
+	return b, nil
 }
 
 // setup is newBuild without what only a build reads, which Scope doesn't:
@@ -1106,6 +1175,20 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 	var err error
 	if image != "" {
 		from = core.NewContainer().From(image)
+	}
+	// Every exec of the build runs as root, whatever user a custom base is
+	// set to: they write under /, in /gobuild and the module cache, which
+	// that user can't, and nothing they make depends on who ran them. The
+	// tests run as the base's user, not here (go.dang's test exec). A root
+	// base is left as it is, so its execs keep their keys.
+	if from != nil {
+		user, err := from.User(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if !isRoot(user) {
+			from = from.WithUser("0:0")
+		}
 	}
 	// The caller's own container downloads a private module, with its
 	// credentials; a public one downloads in the toolchain alone, with the
@@ -1204,13 +1287,14 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 		return nil, err
 	}
 	b := &build{base: base, src: source, roots: roots{Src: mountPath, Mod: gomodcache, Cwd: cwd}, toolImage: toolImage, vcsImage: m.VcsImage, hdr: hdr}
+	b.symlinks = sync.OnceValues(func() (map[string][]string, error) { return b.sourceSymlinks(ctx) })
 	// The module cache is made from the build's go.sums: the main module's,
 	// those of a go.work's modules and its go.work.sum, or the alternate
 	// go.mod a -modfile flag names, with its go.sum. The go command lists
 	// them, from every go.mod and go.sum in the source, and does what it
 	// does before any download, such as switching to the toolchain the
 	// go.mod asks for, which it downloads as a module.
-	include := []string{"**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/vendor/modules.txt"}
+	include := []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt"}
 	download := []string{"go", "mod", "download"}
 	list := []string{"go", "list", "-m", "-f", "{{.GoMod}}"}
 	// The go.mod the build reads its go directive from: the alternate one,
@@ -1276,6 +1360,7 @@ if [ -z "$mode" ] && [ -n "$(find "$src" -path '*/vendor/modules.txt' | head -n 
 fi
 printf '%s' "$mode" > /gobuild/mode
 : > /gobuild/sums
+: > /gobuild/replaces
 go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 [ "$mode" = vendor ] || {
 	gomods=$(` + strings.Join(listed, " ") + `)
@@ -1288,6 +1373,11 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		work=$(go env GOWORK)
 		for f in $gomods; do [ ! -f "${f%.mod}.sum" ] || cat "${f%.mod}.sum" >> /gobuild/sums; done
 		if [ -n "$work" ] && [ "$work" != off ] && [ -f "$work.sum" ]; then cat "$work.sum" >> /gobuild/sums; fi
+		# The replacements the go command applies are those of the main modules
+		# and the go.work, as it parses them. A failure loses only them, and the
+		# go command says why on stderr.
+		for f in $gomods; do go mod edit -json "$f" >> /gobuild/replaces || true; done
+		if [ -n "$work" ] && [ "$work" != off ]; then go work edit -json "$work" >> /gobuild/replaces || true; fi
 	fi
 }`
 	first, err := base.
@@ -1299,6 +1389,10 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		return nil, fmt.Errorf("go mod download: %w", withStderr(err))
 	}
 	sumFile, err := first.File("/gobuild/sums").Contents(ctx)
+	if err != nil {
+		return nil, err
+	}
+	replaceFile, err := first.File("/gobuild/replaces").Contents(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -1348,7 +1442,14 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 	if len(switched) > 0 {
 		entries = nil
 	} else {
-		d := &downloader{public: public, private: caller, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr}
+		// A private module downloads in the caller's own container, as its
+		// user, who may not be root.
+		var private *dagger.Container
+		if private, err = withGobuildWritable(ctx, caller); err != nil {
+			return nil, err
+		}
+		d := &downloader{public: public, private: private, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr,
+			replaces: replacementsIn(parseModuleReplaces(replaceFile), entries)}
 		// The modules the go command fetches directly rather than through a
 		// proxy: GONOPROXY's, or GOPRIVATE's when it's unset or empty.
 		if d.privatePatterns, err = firstEnv(ctx, caller, "GONOPROXY", "GOPRIVATE"); err != nil {
@@ -1391,6 +1492,23 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		}
 	}
 	return b, nil
+}
+
+// sourceSymlinks is the source's symlinks named like Go files, each with the
+// paths it leads to (parseSymlinks). It is read in an exec of its own over
+// the source as it is, like sourceSizes: the listing is what a build reads
+// of the source alone to select a package's files, so it can't come from the
+// plan, which holds a link only for a test file.
+func (b *build) sourceSymlinks(ctx context.Context) (map[string][]string, error) {
+	out, err := core.NewContainer().From(b.toolImage).
+		WithMountedDirectory(hdrDir, b.hdr, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true}).
+		WithMountedDirectory("/gobuild/src", b.src, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true}).
+		WithExec([]string{hdrBin, "symlinks", "/gobuild/src"}, bare).
+		Stdout(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return parseSymlinks(out), nil
 }
 
 // sourceSizes is the size of every Go file in the source, by its path in
@@ -1444,6 +1562,27 @@ func weighSource(blocks map[string]*block, weights map[string]int64, sizes map[s
 	}
 }
 
+// isRoot reports whether a container's configured user, as its image sets
+// it, runs as root: unset, or root's name or id, with or without a group.
+func isRoot(user string) bool {
+	name, _, _ := strings.Cut(user, ":")
+	return name == "" || name == "root" || name == "0"
+}
+
+// withGobuildWritable is ctr with /gobuild a directory any user can write,
+// when ctr's user is not root: a download in it makes its files there, and
+// the mounts under /gobuild would leave it owned by root.
+func withGobuildWritable(ctx context.Context, ctr *dagger.Container) (*dagger.Container, error) {
+	user, err := ctr.User(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if isRoot(user) {
+		return ctr, nil
+	}
+	return ctr.WithDirectory("/", core.NewDirectory().WithNewDirectory("gobuild", core.DirectoryWithNewDirectoryOpts{Permissions: 0o777})), nil
+}
+
 // canonical is from with ctr's environment and nothing else of ctr's.
 func canonical(ctx context.Context, ctr *dagger.Container, from *dagger.Container) (*dagger.Container, error) {
 	names, values, err := envOf(ctx, ctr)
@@ -1470,6 +1609,12 @@ func (b *build) plan(ctx context.Context, headers *dagger.File, flags []string, 
 		cmd = []string{"go", "test", "-c", "-n"}
 	}
 	cmd = append(cmd, flags...)
+	if !test {
+		// go build -v prints each package's name into the plan, after its
+		// header, which replays as a command. Last, it also overrules a -v
+		// in flags and in GOFLAGS; go test -c -n prints no names.
+		cmd = append(cmd, "-v=false")
+	}
 	cmd = append(cmd, "-o", planOut+"/out", pkg)
 	p, err := b.planWith(ctx, headers, shJoin(cmd), nil)
 	if err != nil {
@@ -1629,13 +1774,20 @@ func (b *build) planWith(ctx context.Context, headers *dagger.File, goCmd string
 // the work directory of the block that links it, as numbered in the plan,
 // which is the same go test command. It reads the plan's view of the source
 // with pkgs' own test files whole, as the test names and examples come from
-// them, so it runs again when they change.
+// them, so it runs again when they change. A test file that is a symlink is
+// whole with what it leads to (testLinkTargets): the tests are in the target,
+// which the plan's view holds as its header.
 func (b *build) testmains(ctx context.Context, headers *dagger.File, flags, pkgs, dirs, links []string) func(id string) (*dagger.File, error) {
 	written := sync.OnceValues(func() (*dagger.Directory, error) {
+		symlinks, err := b.symlinks()
+		if err != nil {
+			return nil, fmt.Errorf("source symlinks: %w", withStderr(err))
+		}
 		var include []string
 		for _, dir := range dirs {
 			include = append(include, path.Join(dir, "*_test.go"))
 		}
+		include = append(include, testLinkTargets(dirs, symlinks)...)
 		tests := b.src.Filter(dagger.DirectoryFilterOpts{Include: include})
 		cmd := []string{"go", "test", "-c", "-work", "-toolexec=false"}
 		cmd = append(cmd, flags...)

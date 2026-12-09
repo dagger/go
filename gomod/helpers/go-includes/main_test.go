@@ -620,3 +620,117 @@ func TestModuleGoVersion(t *testing.T) {
 		t.Fatalf("none.goversion: %q, %v", data, err)
 	}
 }
+
+// The go command opens every Go file of a package it loads, a symlink's target
+// included, so a module's source needs what its Go files that are symlinks
+// lead to: etcd's client/v3 examples are links into its tests module, which
+// no replace reaches. A target the module's own patterns match, a Go file in
+// its tree or a replaced module's, adds nothing. A link that is in a module
+// no replace reaches adds nothing to the others, and one that leads out of the
+// workspace, or to an absolute path, adds nothing at all. A pattern matches one
+// path as written.
+func TestIncludesFollowSymlinks(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"app/go.mod":                     "module example.com/app\n\ngo 1.25\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n",
+		"app/app.go":                     "package app\n",
+		"app/sub/real_test.go":           "package app\n",
+		"lib/go.mod":                     "module example.com/lib\n\ngo 1.25\n",
+		"lib/lib.go":                     "package lib\n",
+		"other/go.mod":                   "module example.com/other\n\ngo 1.25\n",
+		"other/other.go":                 "package other\n",
+		"tests/go.mod":                   "module example.com/tests\n\ngo 1.25\n",
+		"tests/examples/example_test.go": "package app_test\n",
+		"tests/chain.go":                 "package app\n",
+		"tests/lib_link.go":              "package lib\n",
+		"tests/x.go":                     "package other\n",
+		"tests/ex[1]/brk_test.go":        "package app_test\n",
+		"mid/placeholder":                "",
+		"ext/abs.go":                     "package ext\n",
+	})
+	// Out of the workspace: a file beside its root.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(root), "out.go"), []byte("package out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		// A test link to another module's file.
+		"app/example_test.go": "../tests/examples/example_test.go",
+		// A chain, through a link that is in no module.
+		"app/chain.go": "../mid/hop.go",
+		"mid/hop.go":   "../tests/chain.go",
+		// A target in the module's tree, which its patterns match.
+		"app/inside_test.go": "sub/real_test.go",
+		// A name a pattern reads specially.
+		"app/brk_test.go": "../tests/ex[1]/brk_test.go",
+		// A link in a module the app replaces.
+		"lib/link.go": "../tests/lib_link.go",
+		// A link in a module no replace reaches from app.
+		"other/x.go": "../tests/x.go",
+		// Out of the workspace, and absolute.
+		"app/out.go": "../../out.go",
+		"app/abs.go": filepath.Join(root, "ext", "abs.go"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, filepath.FromSlash(link))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index, err := indexLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A module's patterns are its base patterns, then those of the modules it
+	// replaces, then the files its links lead to.
+	includes := func(module string, replaced ...string) (base, links []string) {
+		t.Helper()
+		got, err := index.includesFor(module, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(includeBasePatterns(module))
+		for _, r := range replaced {
+			n += len(includeBasePatterns(r))
+		}
+		return got[:n], got[n:]
+	}
+	base, links := includes("app", "lib")
+	if want := append(includeBasePatterns("app"), includeBasePatterns("lib")...); !reflect.DeepEqual(base, want) {
+		t.Errorf("app's base patterns:\n got: %q\nwant: %q", base, want)
+	}
+	// In the order of the links' paths: brk_test.go, chain.go, example_test.go,
+	// then lib's.
+	want := []string{
+		`tests/ex\[1\]/brk_test.go`,
+		"mid/hop.go",
+		"tests/chain.go",
+		"tests/examples/example_test.go",
+		"tests/lib_link.go",
+	}
+	if !reflect.DeepEqual(links, want) {
+		t.Errorf("app's link patterns:\n got: %q\nwant: %q", links, want)
+	}
+	if _, links := includes("other"); !reflect.DeepEqual(links, []string{"tests/x.go"}) {
+		t.Errorf("other's link patterns: %q", links)
+	}
+	if _, links := includes("lib"); !reflect.DeepEqual(links, []string{"tests/lib_link.go"}) {
+		t.Errorf("lib's link patterns: %q", links)
+	}
+	if _, links := includes("tests"); len(links) != 0 {
+		t.Errorf("tests holds no link, but its link patterns are %q", links)
+	}
+}
+
+func TestLiteralPattern(t *testing.T) {
+	for in, want := range map[string]string{
+		"a/b.go":     "a/b.go",
+		"a/[1].go":   `a/\[1\].go`,
+		"a/x*?.go":   `a/x\*\?.go`,
+		"a/b^c.go":   `a/b\^c.go`,
+		`a/b\c.go`:   `a/b\\c.go`,
+		"!x.go":      `\!x.go`,
+		"a/!x.go":    "a/!x.go",
+		"a b/c d.go": "a b/c d.go",
+	} {
+		if got := literalPattern(in); got != want {
+			t.Errorf("literalPattern(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

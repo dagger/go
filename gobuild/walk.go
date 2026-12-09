@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -126,6 +127,11 @@ type walker struct {
 	// this id links, which its main package compiles; nil for a binary. It
 	// waits for the step that writes it, which runs alongside the walk.
 	testmain func(id string) (*dagger.File, error)
+	// keepFailures is set for a walk whose packages each have a result of
+	// their own, as a set of test binaries does: a package whose build failed
+	// has the failure in its result (result.buildFailure), and the walk fails
+	// only for a failure that isn't one.
+	keepFailures bool
 }
 
 // profileOutput is the PGO profile step's output and where scripts read it.
@@ -163,7 +169,12 @@ type result struct {
 	// the dependency call built is no node of the walk that reads it.
 	importPath string
 	err        error // set before done closes; dependents read it
-	done       chan struct{}
+	// buildFailure is set with err when it is a package's build failing, as
+	// go test reports one: an exec of the build that exited non-zero, or a
+	// dependency's build failing so. Another error, such as an exec killed by
+	// a signal, a cancelled call or the engine's, isn't deterministic.
+	buildFailure bool
+	done         chan struct{}
 }
 
 // walk runs nodes and returns their results, with done's: the results of
@@ -210,6 +221,7 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 				<-dr.done
 				if dr.err != nil {
 					r.err = fmt.Errorf("%s: %w", dr.importPath, dr.err)
+					r.buildFailure = dr.buildFailure
 					return
 				}
 				if !n.Link {
@@ -289,6 +301,7 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 				// a hash of the whole binary on every link.
 				r.dir = out
 				r.file, r.err = r.dir.File(n.Output).Sync(ctx)
+				r.buildFailure = buildFailure(r.err)
 				r.err = execFailure(r.err)
 				return
 			}
@@ -297,6 +310,7 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 			// its dependents' execs cached.
 			r.dir = out
 			r.file, r.err = out.File(n.Output).Sync(ctx, core.FileSyncOpts{KeyByContent: true})
+			r.buildFailure = buildFailure(r.err)
 			r.err = execFailure(r.err)
 			switch {
 			case r.err != nil || !links:
@@ -314,7 +328,10 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 	wg.Wait()
 	var errs []string
 	for _, n := range nodes {
-		if r := results[n.ID]; r.err != nil {
+		// A walk that keeps failures leaves a package's build failure in its
+		// result. It still fails for any other: it isn't deterministic, such as
+		// an exec killed for memory, and the walk's result is cached.
+		if r := results[n.ID]; r.err != nil && !(w.keepFailures && r.buildFailure) {
 			errs = append(errs, r.err.Error())
 		}
 	}
@@ -354,7 +371,7 @@ type packageSource struct {
 // imports build, rather than in its slot. The synced directory carries its
 // ID, so the package's exec doesn't ask for it either. A failed sync leaves
 // the unsynced directory, whose error shows again where it's mounted.
-func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[string]*block) map[string]*packageSource {
+func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[string]*block, symlinks map[string][]string) map[string]*packageSource {
 	sources := map[string]*packageSource{}
 	for id, bl := range blocks {
 		if bl.isProfile || len(bl.srcFiles) == 0 {
@@ -364,7 +381,7 @@ func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[s
 		sources[id] = s
 		go func() {
 			defer close(s.done)
-			s.dir, s.at = selected(src, bl.srcFiles)
+			s.dir, s.at = selected(src, bl.srcFiles, symlinks)
 			if bl.srcNonGo {
 				s.dir = nonGo.WithDirectory(path.Join(".", s.at), s.dir)
 				s.at = ""
@@ -380,17 +397,99 @@ func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[s
 // selected is the part of dir that files name, and where under the root to
 // mount it: their deepest common directory, filtered to them. A package's
 // files share its own directory as a rule, so selecting costs per package,
-// not per tree. A pattern such as "**/*.h" selects from the whole tree.
-func selected(dir *dagger.Directory, files []string) (*dagger.Directory, string) {
-	at := commonDir(files)
+// not per tree. A pattern such as "**/*.h" selects from the whole tree. A
+// file that is a symlink is selected with what it leads to (selection),
+// which may be outside the directory: only a package that holds one selects
+// more than its own files.
+func selected(dir *dagger.Directory, files []string, symlinks map[string][]string) (*dagger.Directory, string) {
+	at, include := selection(files, symlinks)
 	if at == "" {
-		return dir.Filter(dagger.DirectoryFilterOpts{Include: files}), ""
+		return dir.Filter(dagger.DirectoryFilterOpts{Include: include}), ""
 	}
-	rel := make([]string, len(files))
-	for i, f := range files {
-		rel[i] = strings.TrimPrefix(f, at+"/")
+	return dir.Directory(at).Filter(dagger.DirectoryFilterOpts{Include: include}), at
+}
+
+// selection is the directory selected from, relative to the source's root,
+// and the filter patterns, relative to it, that select files and what the
+// symlinks among them lead to (linkTargets). Files may be patterns; what a
+// symlink leads to is a path, so it is escaped where a pattern reads it
+// specially.
+func selection(files []string, symlinks map[string][]string) (at string, include []string) {
+	targets := linkTargets(files, symlinks)
+	at = commonDir(append(slices.Clone(files), targets...))
+	relative := func(p string) string {
+		if at == "" {
+			return p
+		}
+		return strings.TrimPrefix(p, at+"/")
 	}
-	return dir.Directory(at).Filter(dagger.DirectoryFilterOpts{Include: rel}), at
+	for _, f := range files {
+		include = append(include, relative(f))
+	}
+	for _, t := range targets {
+		include = append(include, literalPatterns([]string{relative(t)})...)
+	}
+	return at, include
+}
+
+// parseSymlinks is the source's symlinks named like Go files, from the list
+// "gohdr symlinks" writes: a line for each, its path in the source and, tab
+// separated, the paths it leads to, through chains of links, the last one the
+// file a package reads.
+func parseSymlinks(list string) map[string][]string {
+	symlinks := map[string][]string{}
+	for _, line := range strings.Split(list, "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "\t")
+		symlinks[f[0]] = f[1:]
+	}
+	return symlinks
+}
+
+// linkTargets is the paths that the files among files that are symlinks lead
+// to, in the order they are found, each once, less those in files: a file a
+// package compiles that is a link leads to nothing in an exec that holds only
+// the package's directory. It is nil for a package that has no symlink.
+func linkTargets(files []string, symlinks map[string][]string) []string {
+	var targets []string
+	for _, f := range files {
+		for _, t := range symlinks[f] {
+			if !slices.Contains(files, t) && !slices.Contains(targets, t) {
+				targets = append(targets, t)
+			}
+		}
+	}
+	return targets
+}
+
+// testLinkTargets are the filter patterns of the files that the symlinks
+// among the *_test.go files of dirs lead to (linkTargets), each matching one
+// path as written (literalPatterns), less the test files of dirs, which their
+// own pattern matches. The test main of a package is written from its test
+// files whole, so a test file that is a link needs what it leads to whole,
+// where the plan's view of the source holds it as a header.
+func testLinkTargets(dirs []string, symlinks map[string][]string) []string {
+	// A directory at the root of the source is "" in dirs, and "." as a file's.
+	own := func(file string) bool {
+		return strings.HasSuffix(file, "_test.go") &&
+			slices.ContainsFunc(dirs, func(dir string) bool { return path.Clean(dir) == path.Dir(file) })
+	}
+	var links []string
+	for link := range symlinks {
+		if own(link) {
+			links = append(links, link)
+		}
+	}
+	sort.Strings(links)
+	var targets []string
+	for _, target := range linkTargets(links, symlinks) {
+		if !own(target) {
+			targets = append(targets, target)
+		}
+	}
+	return literalPatterns(targets)
 }
 
 // fileTree is a directory holding files from dir, the module cache, at the
@@ -610,6 +709,17 @@ func literalPatterns(paths []string) []string {
 		out[i] = b.String()
 	}
 	return out
+}
+
+// buildFailure is whether err, a package exec's, is its build failing: the
+// exec exited non-zero, as a compile or a link that reports an error does.
+// It isn't when a signal killed the exec, whose exit code is 128 and the
+// signal's number (137 for the kill the kernel gives a process out of
+// memory), or when no exec ran to the end, such as for a cancelled call: those
+// say nothing of the package, and the next run may not have them.
+func buildFailure(err error) bool {
+	var execErr *dagger.ExecError
+	return errors.As(err, &execErr) && execErr.ExitCode > 0 && execErr.ExitCode < 128
 }
 
 // execFailure is a package exec's failure with what the exec printed: the

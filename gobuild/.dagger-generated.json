@@ -1,10 +1,10 @@
 {
   "version": 1,
   "files": {
-    "dagger.dispatch.gen.go": "9d47bc1736691d7032021adede338257c66c56792226c4c85a86f6fbe00405e1",
-    "dagger.gen.go": "0fa87178ea807e8172afc986d17ed85d28eb51937173fe0e5a5372921955aa03",
+    "dagger.dispatch.gen.go": "c85a01250937d3c43ccf828ee61445915362536b1406089df44abb0365d72943",
+    "dagger.gen.go": "a96d1bf9e9ddece23d6fc8bb7efd17fe2c5c4187e1b2f2fef054d3b4500c7add",
     "internal/dagger/dagger.gen.go": "a678fa0d34a0878461f0bb934e3411044f5daf92742fa25d0072cfd79b854449",
-    "internal/dagger/entrypoint/main.dang": "b91489068f76e40aa84bd445854cee27c2700eb7ec05f37324228879188428f6",
-    "internal/dagger/gobuild.gen.go": "de07db6fa7be851b32d8d1bf132dc73fc7b0ba9f52fe13a48a26ca5a6243f554"
+    "internal/dagger/entrypoint/main.dang": "1cb933fb1a4f937cb1c2d043d0699f8df9fc7f2db68cdbbe3fd0c47e3c65f7c0",
+    "internal/dagger/gobuild.gen.go": "1e1c4e00871dfc537ff68a87f9dc51aae396d49cc791cf1f75b35c9997a28073"
   }
 }

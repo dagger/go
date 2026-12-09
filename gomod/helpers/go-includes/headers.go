@@ -47,13 +47,30 @@ func (index *localIndex) writeHeaderPack(path string) error {
 			files = append(files, work)
 		}
 	}
-	sort.Strings(files)
+	// The files that the symlinks among the Go files lead to, when they lie in
+	// no module of the root (linkTargets): the go command opens every Go file
+	// of a package, and fails on a link to nothing, in the plan's exec too,
+	// which reads this pack alone. A root that is one module's source holds
+	// the trees of the modules it replaces and not those of the others, so a
+	// link into another module leads out of every module the root has.
 	goFiles := index.goFileFacts()
+	linked := map[string]*goFileFacts{}
+	for _, target := range index.linkTargets(index.moduleRoots) {
+		if linked[target] == nil {
+			linked[target] = readGoFile(filepath.Join(index.root, filepath.FromSlash(target)), target)
+			files = append(files, target)
+		}
+	}
+	sort.Strings(files)
 	datas := make([][]byte, len(files))
 	modes := make([]fs.FileMode, len(files))
 	errs := make([]error, len(files))
 	forEach(len(files), func(i int) {
-		if facts, ok := goFiles[files[i]]; ok {
+		facts, ok := goFiles[files[i]]
+		if !ok {
+			facts, ok = linked[files[i]]
+		}
+		if ok {
 			datas[i], modes[i], errs[i] = facts.header, facts.headerMode, facts.headerErr
 			return
 		}

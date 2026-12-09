@@ -348,6 +348,12 @@ type GobuildDiscoverOpts struct {
 	PrivatePatterns string
 
 	Tags []string
+	// The build's replacements of a module by a version of another that sums
+	// names a zip of (replacementsIn), each as the replaced module's path,
+	// the replacement's and its version. A package of the
+	// replaced module's path is the replacement's. Left out when there are
+	// none, so no other build's call is keyed by it.
+	Replaces []string
 }
 
 // Discover downloads, as discover does, the modules a build may read, from
@@ -374,6 +380,10 @@ func (r *Gobuild) Discover(public *Container, gomodcache string, sums string, go
 		// `tags` optional argument
 		if !querybuilder.IsZeroValue(opts[i].Tags) {
 			q = q.Arg("tags", opts[i].Tags)
+		}
+		// `replaces` optional argument
+		if !querybuilder.IsZeroValue(opts[i].Replaces) {
+			q = q.Arg("replaces", opts[i].Replaces)
 		}
 	}
 	q = q.Arg("public", public)
@@ -659,6 +669,16 @@ type GobuildTestBinariesOpts struct {
 // package's directory, relative to workdir, named as go test -c names it,
 // e.g. "a/a.test". A package with no test files for the target, whose files
 // build constraints leave out, has none, as go test builds it none.
+//
+// A package whose build fails has no binary, and go test, which runs the
+// packages that build, reports it alone: its failure is in the file
+// failurePath names, and the other packages have their binaries. Only a
+// build's own failure is reported so,
+// a compile or link that exited non-zero, or the failure of a package that
+// imports one (result.buildFailure). Any other fails the call, as does a
+// failure of the set as a whole, such as a package that can't load: the
+// call's result is kept, and a failure that the next run may not have must
+// not be.
 func (r *Gobuild) TestBinaries(base *Container, source *Directory, headers *File, mountPath string, pkgs []string, opts ...GobuildTestBinariesOpts) *Directory {
 	assertNotNil("base", base)
 	assertNotNil("source", source)

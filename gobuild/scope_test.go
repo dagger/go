@@ -7,8 +7,8 @@ import (
 
 func TestScopeInclude(t *testing.T) {
 	marks := map[string][]string{"web": {"embed"}, "unread": {"cgo", "link"}}
-	got, exclude, ok := scopeInclude([]string{"cmd/app", ".", "web", "web/sub", ""}, marks, []string{"unread/x.c", "other/sub/a.s", "dir.c/"}, nil, true)
-	want := []string{"**/go.mod", "**/go.sum", "go.work", "go.work.sum", "**/vendor/modules.txt",
+	got, exclude, ok := scopeInclude([]string{"cmd/app", ".", "web", "web/sub", ""}, marks, []string{"unread/x.c", "other/sub/a.s", "dir.c/"}, nil, nil, true)
+	want := []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt",
 		"*.go", "*.syso", "default.pgo",
 		"cmd/app/*.go", "cmd/app/*.syso", "cmd/app/default.pgo",
 		"web/**",
@@ -18,16 +18,27 @@ func TestScopeInclude(t *testing.T) {
 	}
 	// Without tests, test files are left out but where an embed may name
 	// them: in or below a directory that embeds.
-	got, exclude, ok = scopeInclude([]string{"cmd/app", ".", "web", "web/sub", ""}, marks, nil, nil, false)
+	got, exclude, ok = scopeInclude([]string{"cmd/app", ".", "web", "web/sub", ""}, marks, nil, nil, nil, false)
 	if want := []string{"*_test.go", "cmd/app/*_test.go"}; !ok || !reflect.DeepEqual(exclude, want) {
 		t.Fatalf("scopeInclude without tests: exclude %q, %v; want %q", exclude, ok, want)
 	}
 	// A directory named like a test file, such as a package's or another
 	// workspace module's, is kept: the directory holding it leaves its test
 	// files in.
-	_, exclude, ok = scopeInclude([]string{".", "cmd/app", "cmd/app/lib_test.go/inner"}, nil, nil, []string{"cmd/app/lib_test.go", "other_test.go"}, false)
+	_, exclude, ok = scopeInclude([]string{".", "cmd/app", "cmd/app/lib_test.go/inner"}, nil, nil, []string{"cmd/app/lib_test.go", "other_test.go"}, nil, false)
 	if want := []string{"cmd/app/lib_test.go/inner/*_test.go"}; !ok || !reflect.DeepEqual(exclude, want) {
 		t.Fatalf("scopeInclude with directories named like a test file: exclude %q, %v; want %q", exclude, ok, want)
+	}
+	// A symlinked Go file in a directory read may lead outside it; one in a
+	// directory the build doesn't read leaves the scope as it was.
+	links := map[string][]string{"cmd/app/extra.go": {"shared/extra.go"}, "unread/x.go": {"shared/x.go"}}
+	if got, _, ok := scopeInclude([]string{".", "cmd/app"}, nil, nil, nil, links, true); ok {
+		t.Errorf("a symlinked Go file in a directory read: scopeInclude = %q, want the whole source", got)
+	}
+	want = []string{"**/go.mod", "**/go.sum", "**/go.work", "**/go.work.sum", "**/vendor/modules.txt",
+		"*.go", "*.syso", "default.pgo"}
+	if got, _, ok := scopeInclude([]string{"."}, nil, nil, nil, links, true); !ok || !reflect.DeepEqual(got, want) {
+		t.Errorf("symlinked Go files in directories not read: scopeInclude = %q, %v; want %q", got, ok, want)
 	}
 	for name, c := range map[string]struct {
 		marks   map[string][]string
@@ -38,7 +49,7 @@ func TestScopeInclude(t *testing.T) {
 		"cgo":                   {map[string][]string{"cmd/app": {"cgo"}}, nil},
 		"a symlink":             {map[string][]string{".": {"link"}}, nil},
 	} {
-		if got, _, ok := scopeInclude([]string{".", "cmd/app", "web/x.h"}, c.marks, c.natives, nil, true); ok {
+		if got, _, ok := scopeInclude([]string{".", "cmd/app", "web/x.h"}, c.marks, c.natives, nil, nil, true); ok {
 			t.Errorf("%s: scopeInclude = %q, want the whole source", name, got)
 		}
 	}
