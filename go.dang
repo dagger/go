@@ -2066,9 +2066,10 @@ type GoModule {
   rank among them, empty when it passed. testDirs are the selected packages
   with tests, in the workspace.
 
-  It evaluates nothing of the module's other packages but their directories,
-  which it is given, so the engine requests it makes don't grow with the
-  module.
+  It builds the test binaries of the selected packages together, in one call
+  that every package of the selection shares, and runs only its own package's
+  binary. It reads nothing of the other packages but their directories, which
+  it is given, so the engine requests it makes don't grow with the module.
   """
   let selectedTestResults(
     inputs: GoTestInputs!,

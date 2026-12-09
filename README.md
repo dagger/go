@@ -1,7 +1,7 @@
 > This Go module requires Dagger v1.0.0-beta.22 or later for selected collection
 > arguments on checks.
-> Each test receives the filtered package collection and passes it directly to
-> the shared module runner. No self API call or Dang import aliases are needed.
+> Each test receives the filtered package collection and reads its result from
+> its package's own run. No self API call or Dang import aliases are needed.
 
 # go
 
