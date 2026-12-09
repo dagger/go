@@ -33,3 +33,67 @@ func TestLiteralPatterns(t *testing.T) {
 		t.Errorf("literalPatterns: %q", got)
 	}
 }
+
+// A package's exec selects its own files from the source, and what the
+// symlinks among them lead to, which may be outside its directory: a package
+// without a symlink selects what it always did.
+func TestLinkTargets(t *testing.T) {
+	symlinks := parseSymlinks("lib/chain.go\tmid/hop.go\tshared/chain.go\n" +
+		"lib/extra.go\tshared/extra.go\n" +
+		"lib/example_test.go\t../tests/x_test.go\n")
+	if got, want := symlinks["lib/chain.go"], []string{"mid/hop.go", "shared/chain.go"}; !slices.Equal(got, want) {
+		t.Errorf("parseSymlinks: lib/chain.go leads to %q, want %q", got, want)
+	}
+	if _, ok := symlinks["lib/lib.go"]; ok {
+		t.Errorf("parseSymlinks: lib/lib.go is no symlink")
+	}
+
+	// A symlink brings what it leads to, through its chain, once, and not
+	// what the package selects already.
+	files := []string{"lib/chain.go", "lib/extra.go", "lib/lib.go", "shared/extra.go"}
+	got := linkTargets(files, symlinks)
+	if want := []string{"mid/hop.go", "shared/chain.go"}; !slices.Equal(got, want) {
+		t.Errorf("a package with symlinks selected %q besides its files, want %q", got, want)
+	}
+	if want := []string{"lib/chain.go", "lib/extra.go", "lib/lib.go", "shared/extra.go"}; !slices.Equal(files, want) {
+		t.Errorf("selecting changed the package's files to %q", files)
+	}
+	// No file of the package is a symlink: nothing is added, whatever other
+	// packages hold.
+	if got := linkTargets([]string{"app/main.go", "app/other.go"}, symlinks); got != nil {
+		t.Errorf("a package without a symlink selected %q besides its files", got)
+	}
+}
+
+// selection of a package that holds no symlink is what it was: the files'
+// directory and the files, relative to it. With one, it reaches what the
+// link leads to, whatever the directory, and escapes the target's name for
+// the filter.
+func TestSelection(t *testing.T) {
+	symlinks := parseSymlinks("lib/extra.go\tshared/extra.go\n" +
+		"linked/extra.go\tshared/_extra[1].go\n" +
+		"lib/deep.go\tlib/sub/x[1].go\n" +
+		"web/page.go\tweb/src/page.go\n")
+	for name, c := range map[string]struct {
+		files   []string
+		links   map[string][]string
+		at      string
+		include []string
+	}{
+		"no symlinks in the source": {[]string{"app/main.go", "app/util.go"}, nil, "app", []string{"main.go", "util.go"}},
+		"none among its files":      {[]string{"app/main.go", "app/util.go"}, symlinks, "app", []string{"main.go", "util.go"}},
+		"patterns are as they were": {[]string{"cmd/**", "x/y.h"}, symlinks, "", []string{"cmd/**", "x/y.h"}},
+		"a link out of the package": {[]string{"lib/extra.go", "lib/lib.go"}, symlinks, "", []string{"lib/extra.go", "lib/lib.go", "shared/extra.go"}},
+		"a target with a pattern's characters": {
+			[]string{"linked/extra.go", "linked/linked.go"}, symlinks, "", []string{"linked/extra.go", "linked/linked.go", `shared/_extra\[1\].go`}},
+		"a target in a directory below": {
+			[]string{"lib/deep.go", "lib/lib.go"}, symlinks, "lib", []string{"deep.go", "lib.go", `sub/x\[1\].go`}},
+		"a target in the directory": {
+			[]string{"web/page.go"}, symlinks, "web", []string{"page.go", "src/page.go"}},
+	} {
+		at, include := selection(c.files, c.links)
+		if at != c.at || !slices.Equal(include, c.include) {
+			t.Errorf("%s: selection = %q, %q; want %q, %q", name, at, include, c.at, c.include)
+		}
+	}
+}

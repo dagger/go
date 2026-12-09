@@ -516,6 +516,68 @@ func TestHdrToolSizes(t *testing.T) {
 	}
 }
 
+// gohdr symlinks lists each symlink named like a Go file by its path under the
+// directory and the paths it leads to, through a chain of links, leaving out
+// links of other names, files that aren't links, and what leads out of the
+// directory.
+func TestHdrToolSymlinks(t *testing.T) {
+	gohdr := filepath.Join(buildHdrTool(t), "gohdr")
+	dir := t.TempDir()
+	write := func(name, data string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(data), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := func(target, name string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(dir, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("plain.go", "package p\n")
+	write("shared/extra.go", "package lib\n")
+	write("examples/example_test.go", "package lib_test\n")
+	write("lib/notgo.txt", "x")
+	link("../shared/extra.go", "lib/extra.go")
+	link("../examples/example_test.go", "lib/example_test.go")
+	// A chain through a link in another directory.
+	link("../mid/hop.go", "lib/chain.go")
+	link("../shared/extra.go", "mid/hop.go")
+	// A link that leaves the directory leads on no further, and neither does
+	// one to an absolute path.
+	link("../../outside.go", "lib/escape.go")
+	link("/etc/hostname", "lib/abs.go")
+	// A link to nothing is listed all the same.
+	link("../missing.go", "lib/dangling.go")
+	// A link of another name isn't a Go file's.
+	link("../shared/extra.go", "lib/extra.txt")
+
+	out, err := exec.Command(gohdr, "symlinks", dir).CombinedOutput()
+	if err != nil {
+		t.Fatalf("symlinks: %v: %s", err, out)
+	}
+	want := strings.Join([]string{
+		"lib/abs.go",
+		"lib/chain.go\tmid/hop.go\tshared/extra.go",
+		"lib/dangling.go\tmissing.go",
+		"lib/escape.go",
+		"lib/example_test.go\texamples/example_test.go",
+		"lib/extra.go\tshared/extra.go",
+		"mid/hop.go\tshared/extra.go",
+		"",
+	}, "\n")
+	if string(out) != want {
+		t.Errorf("symlinks =\n%s\nwant\n%s", out, want)
+	}
+}
+
 // gohdr imports lists a file constrained by a legacy // +build line alone
 // with the expression "+build", and one with a //go:build line by that.
 func TestHdrToolImportsLegacyBuild(t *testing.T) {

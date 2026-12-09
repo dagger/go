@@ -331,6 +331,44 @@ func writeFile(f packFile, dirs *sync.Map) error {
 	return os.WriteFile(f.path, f.data, f.mode)
 }
 
+// symlinks prints a line for each symlink named like a Go file under dir: its
+// path relative to dir and, tab-separated, each path it leads to, through
+// chains of symlinks. A link that names an absolute path or one outside dir
+// leads on no further, and a link that leads to nothing leads to its target
+// all the same. A package's exec reads the Go files it compiles from a
+// directory of its own, so a file that is a link leads to nothing there
+// unless that holds what it leads to too.
+func symlinks(dir string) error {
+	w := bufio.NewWriter(os.Stdout)
+	err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() || !strings.HasSuffix(p, ".go") || d.Type()&fs.ModeSymlink == 0 {
+			return err
+		}
+		rel, err := filepath.Rel(dir, p)
+		if err != nil {
+			return err
+		}
+		w.WriteString(filepath.ToSlash(rel))
+		for cur, i := rel, 0; i < 40; i++ {
+			target, err := os.Readlink(filepath.Join(dir, cur))
+			if err != nil || filepath.IsAbs(target) {
+				break
+			}
+			next := filepath.Join(filepath.Dir(cur), target)
+			if next == ".." || strings.HasPrefix(next, ".."+string(filepath.Separator)) {
+				break
+			}
+			w.WriteString("\t" + filepath.ToSlash(next))
+			cur = next
+		}
+		return w.WriteByte('\n')
+	})
+	if err != nil {
+		return err
+	}
+	return w.Flush()
+}
+
 // sizes prints a line "<size> <path>" for each Go file under dir, the path
 // relative to dir: the real size of the source the plan sees only the
 // headers of.
@@ -1248,12 +1286,14 @@ func main() {
 		err = weigh(args[1])
 	case len(args) == 2 && args[0] == "sizes":
 		err = sizes(args[1])
+	case len(args) == 2 && args[0] == "symlinks":
+		err = symlinks(args[1])
 	case len(args) == 2 && args[0] == "cc":
 		err = cc(args[1])
 	case len(args) == 3 && args[0] == "linkid":
 		err = linkID(args[1], args[2])
 	default:
-		err = fmt.Errorf("usage: gohdr unpack <pack> <dir> <list>, gohdr subset <pack> <out> <list>, gohdr weigh <plan>, gohdr sizes <dir>, gohdr cc <plan>, or gohdr linkid <importcfg> <salt>")
+		err = fmt.Errorf("usage: gohdr unpack <pack> <dir> <list>, gohdr subset <pack> <out> <list>, gohdr weigh <plan>, gohdr sizes <dir>, gohdr symlinks <dir>, gohdr cc <plan>, or gohdr linkid <importcfg> <salt>")
 	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "gohdr:", err)

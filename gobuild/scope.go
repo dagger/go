@@ -140,6 +140,9 @@ func (m *Gobuild) Scope(
 	if err != nil {
 		return nil, err
 	}
+	// The symlinks named like Go files, listed alongside the rest: the
+	// listing is of the source as it is, which the scope narrows.
+	go b.symlinks()
 	var nativeFiles, testDirs []string
 	versioned := false
 	for range patterns {
@@ -168,7 +171,11 @@ func (m *Gobuild) Scope(
 		return whole, nil
 	}
 	dirs := strings.Split(*b.planSrc, "\n")
-	include, exclude, ok := scopeInclude(dirs, b.imports.marks, nativeFiles, testDirs, tests)
+	links, err := b.symlinks()
+	if err != nil {
+		return nil, fmt.Errorf("source symlinks: %w", withStderr(err))
+	}
+	include, exclude, ok := scopeInclude(dirs, b.imports.marks, nativeFiles, testDirs, links, tests)
 	if !ok {
 		return whole, nil
 	}
@@ -209,14 +216,16 @@ func packageDirs(workdir string, packages []string) (dirs []string, ok bool) {
 
 // scopeInclude is the include and exclude patterns of what a build reads of
 // the source directories dirs (Scope), with marks each directory's marks
-// (sourceImports) and natives the source's C, C++ and assembly files, as
-// Directory.glob lists them; not ok when the build may read a file of the
-// source outside them. Without tests, a directory leaves out its test
+// (sourceImports), natives the source's C, C++ and assembly files, as
+// Directory.glob lists them, and links the source's symlinks named like Go
+// files (parseSymlinks); not ok when the build may read a file of the
+// source outside them: a directory holding a symlinked Go file reads what it
+// leads to, wherever that is. Without tests, a directory leaves out its test
 // files, which a build without tests doesn't compile, unless it or one
 // above it embeds, which may name any file, or it holds one of testDirs,
 // the source's directories named like a test file, which the pattern would
 // leave out too.
-func scopeInclude(dirs []string, marks map[string][]string, natives, testDirs []string, tests bool) (include, exclude []string, ok bool) {
+func scopeInclude(dirs []string, marks map[string][]string, natives, testDirs []string, links map[string][]string, tests bool) (include, exclude []string, ok bool) {
 	read := map[string]bool{}
 	for _, d := range dirs {
 		if d != "" {
@@ -226,6 +235,11 @@ func scopeInclude(dirs []string, marks map[string][]string, natives, testDirs []
 	for _, f := range natives {
 		// A directory named like one is none.
 		if !strings.HasSuffix(f, "/") && read[path.Dir(f)] {
+			return nil, nil, false
+		}
+	}
+	for f := range links {
+		if read[path.Dir(f)] {
 			return nil, nil, false
 		}
 	}

@@ -966,7 +966,11 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 			}
 		}
 	}
-	sources := syncSources(ctx, b.src, nonGo, synced)
+	links, err := b.symlinks()
+	if err != nil {
+		return nil, fmt.Errorf("source symlinks: %w", withStderr(err))
+	}
+	sources := syncSources(ctx, b.src, nonGo, synced, links)
 	for _, bl := range blocks {
 		bl.addCFlags(cc)
 	}
@@ -985,7 +989,6 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 		}
 	}
 	// A PGO profile is preprocessed first: every compile reads it.
-	var err error
 	for _, bl := range blocks {
 		if bl.isProfile {
 			if w.profile, err = b.profileStep(ctx, bl, blocks, mods); err != nil {
@@ -1017,7 +1020,7 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 func (b *build) profileStep(ctx context.Context, bl *block, blocks map[string]*block, mods *modules) (*profileOutput, error) {
 	ctr := b.base
 	if len(bl.srcFiles) > 0 {
-		srcDir, at := selected(b.src, bl.srcFiles)
+		srcDir, at := selected(b.src, bl.srcFiles, nil)
 		ctr = ctr.WithMountedDirectory(path.Join(b.roots.Src, at), srcDir, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true})
 	}
 	ctr, err := mods.mount(ctr, bl.modFiles)
@@ -1059,6 +1062,9 @@ type build struct {
 	// sums is the checksum of each downloaded module, by its directory name
 	// in the module cache.
 	sums map[string]string
+	// symlinks is the source's symlinks named like Go files, with what each
+	// leads to (parseSymlinks), listed once, on the first call.
+	symlinks func() (map[string][]string, error)
 	// planSrc and planMods list, a line each, the directories of the source
 	// and of the module cache whose Go files a plan unpacks (planDirs); nil
 	// for every one.
@@ -1098,7 +1104,15 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 	// source as the rest of this setup, which it doesn't depend on: it's
 	// made alongside it. An error shows again where the plan mounts it.
 	go planSource(source).Sync(ctx)
-	return setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags, true)
+	b, err := setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags, true)
+	if err != nil {
+		return nil, err
+	}
+	// Every build selects its packages' sources with the listing of the
+	// source's symlinks (walk), which it needs once the plan is made: it is
+	// read alongside the plan, from the source as it is.
+	go b.symlinks()
+	return b, nil
 }
 
 // setup is newBuild without what only a build reads, which Scope doesn't:
@@ -1220,6 +1234,7 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 		return nil, err
 	}
 	b := &build{base: base, src: source, roots: roots{Src: mountPath, Mod: gomodcache, Cwd: cwd}, toolImage: toolImage, vcsImage: m.VcsImage, hdr: hdr}
+	b.symlinks = sync.OnceValues(func() (map[string][]string, error) { return b.sourceSymlinks(ctx) })
 	// The module cache is made from the build's go.sums: the main module's,
 	// those of a go.work's modules and its go.work.sum, or the alternate
 	// go.mod a -modfile flag names, with its go.sum. The go command lists
@@ -1424,6 +1439,23 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		}
 	}
 	return b, nil
+}
+
+// sourceSymlinks is the source's symlinks named like Go files, each with the
+// paths it leads to (parseSymlinks). It is read in an exec of its own over
+// the source as it is, like sourceSizes: the listing is what a build reads
+// of the source alone to select a package's files, so it can't come from the
+// plan, which holds a link only for a test file.
+func (b *build) sourceSymlinks(ctx context.Context) (map[string][]string, error) {
+	out, err := core.NewContainer().From(b.toolImage).
+		WithMountedDirectory(hdrDir, b.hdr, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true}).
+		WithMountedDirectory("/gobuild/src", b.src, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true}).
+		WithExec([]string{hdrBin, "symlinks", "/gobuild/src"}, bare).
+		Stdout(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return parseSymlinks(out), nil
 }
 
 // sourceSizes is the size of every Go file in the source, by its path in

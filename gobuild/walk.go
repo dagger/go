@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"path"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -354,7 +355,7 @@ type packageSource struct {
 // imports build, rather than in its slot. The synced directory carries its
 // ID, so the package's exec doesn't ask for it either. A failed sync leaves
 // the unsynced directory, whose error shows again where it's mounted.
-func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[string]*block) map[string]*packageSource {
+func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[string]*block, symlinks map[string][]string) map[string]*packageSource {
 	sources := map[string]*packageSource{}
 	for id, bl := range blocks {
 		if bl.isProfile || len(bl.srcFiles) == 0 {
@@ -364,7 +365,7 @@ func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[s
 		sources[id] = s
 		go func() {
 			defer close(s.done)
-			s.dir, s.at = selected(src, bl.srcFiles)
+			s.dir, s.at = selected(src, bl.srcFiles, symlinks)
 			if bl.srcNonGo {
 				s.dir = nonGo.WithDirectory(path.Join(".", s.at), s.dir)
 				s.at = ""
@@ -380,17 +381,71 @@ func syncSources(ctx context.Context, src, nonGo *dagger.Directory, blocks map[s
 // selected is the part of dir that files name, and where under the root to
 // mount it: their deepest common directory, filtered to them. A package's
 // files share its own directory as a rule, so selecting costs per package,
-// not per tree. A pattern such as "**/*.h" selects from the whole tree.
-func selected(dir *dagger.Directory, files []string) (*dagger.Directory, string) {
-	at := commonDir(files)
+// not per tree. A pattern such as "**/*.h" selects from the whole tree. A
+// file that is a symlink is selected with what it leads to (selection),
+// which may be outside the directory: only a package that holds one selects
+// more than its own files.
+func selected(dir *dagger.Directory, files []string, symlinks map[string][]string) (*dagger.Directory, string) {
+	at, include := selection(files, symlinks)
 	if at == "" {
-		return dir.Filter(dagger.DirectoryFilterOpts{Include: files}), ""
+		return dir.Filter(dagger.DirectoryFilterOpts{Include: include}), ""
 	}
-	rel := make([]string, len(files))
-	for i, f := range files {
-		rel[i] = strings.TrimPrefix(f, at+"/")
+	return dir.Directory(at).Filter(dagger.DirectoryFilterOpts{Include: include}), at
+}
+
+// selection is the directory selected from, relative to the source's root,
+// and the filter patterns, relative to it, that select files and what the
+// symlinks among them lead to (linkTargets). Files may be patterns; what a
+// symlink leads to is a path, so it is escaped where a pattern reads it
+// specially.
+func selection(files []string, symlinks map[string][]string) (at string, include []string) {
+	targets := linkTargets(files, symlinks)
+	at = commonDir(append(slices.Clone(files), targets...))
+	relative := func(p string) string {
+		if at == "" {
+			return p
+		}
+		return strings.TrimPrefix(p, at+"/")
 	}
-	return dir.Directory(at).Filter(dagger.DirectoryFilterOpts{Include: rel}), at
+	for _, f := range files {
+		include = append(include, relative(f))
+	}
+	for _, t := range targets {
+		include = append(include, literalPatterns([]string{relative(t)})...)
+	}
+	return at, include
+}
+
+// parseSymlinks is the source's symlinks named like Go files, from the list
+// "gohdr symlinks" writes: a line for each, its path in the source and, tab
+// separated, the paths it leads to, through chains of links, the last one the
+// file a package reads.
+func parseSymlinks(list string) map[string][]string {
+	symlinks := map[string][]string{}
+	for _, line := range strings.Split(list, "\n") {
+		if line == "" {
+			continue
+		}
+		f := strings.Split(line, "\t")
+		symlinks[f[0]] = f[1:]
+	}
+	return symlinks
+}
+
+// linkTargets is the paths that the files among files that are symlinks lead
+// to, in the order they are found, each once, less those in files: a file a
+// package compiles that is a link leads to nothing in an exec that holds only
+// the package's directory. It is nil for a package that has no symlink.
+func linkTargets(files []string, symlinks map[string][]string) []string {
+	var targets []string
+	for _, f := range files {
+		for _, t := range symlinks[f] {
+			if !slices.Contains(files, t) && !slices.Contains(targets, t) {
+				targets = append(targets, t)
+			}
+		}
+	}
+	return targets
 }
 
 // fileTree is a directory holding files from dir, the module cache, at the
