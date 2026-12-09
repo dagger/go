@@ -551,17 +551,27 @@ func (index *localIndex) includesFor(moduleRoot string, test, generate bool) ([]
 }
 
 // linkIncludes returns the patterns of the files that the symlinks among the
-// Go files of modules lead to, through chains of links, named like Go files,
-// which the base patterns of modules don't match: a link that leads out of
-// every one of them, as etcd's client/v3 examples do into its tests module.
-// The go command opens a package's every Go file, a test file's link in a
-// build without tests too, and fails when the link leads to nothing. Each
-// pattern matches one path as written (literalPattern). A link that is
-// absolute, or leads out of the workspace, adds nothing. A link to a file that
-// isn't named like a Go file isn't followed: the scan's input (gomod's
-// goSourceInclude) leaves such a file out, so it fails reading the link first.
+// Go files of modules lead to (linkTargets): each matches one path as written
+// (literalPattern).
 func (index *localIndex) linkIncludes(modules []string) []string {
 	var includes []string
+	for _, target := range index.linkTargets(modules) {
+		includes = append(includes, literalPattern(target))
+	}
+	return includes
+}
+
+// linkTargets returns the paths of the files that the symlinks among the Go
+// files of modules lead to, through chains of links, named like Go files,
+// which the trees of modules don't hold: a link that leads out of every one
+// of them, as etcd's client/v3 examples do into its tests module. The go
+// command opens a package's every Go file, a test file's link in a build
+// without tests too, and fails when the link leads to nothing. A link that
+// is absolute, or leads out of the workspace, adds nothing. A link to a file
+// that isn't named like a Go file isn't followed: the scan's input (gomod's
+// goSourceInclude) leaves such a file out, so it fails reading the link first.
+func (index *localIndex) linkTargets(modules []string) []string {
+	var targets []string
 	for _, module := range modules {
 		for _, link := range index.goLinksByModule[module] {
 			for cur, hops := link, 0; hops < maxLinks; hops++ {
@@ -574,13 +584,13 @@ func (index *localIndex) linkIncludes(modules []string) []string {
 					break
 				}
 				if strings.HasSuffix(next, ".go") && !inModules(modules, next) {
-					includes = append(includes, literalPattern(next))
+					targets = append(targets, next)
 				}
 				cur = next
 			}
 		}
 	}
-	return includes
+	return targets
 }
 
 // maxLinks is how many symlinks in a chain the system follows to a file: Linux

@@ -561,6 +561,138 @@ func TestHeaderPackHoldsEmbeddable(t *testing.T) {
 	}
 }
 
+// packEntry is one entry of a header pack.
+type packEntry struct {
+	mode uint32
+	data string
+}
+
+// packEntries reads the header pack that index writes. After its first line,
+// each entry is its path, its mode in octal and its length, on lines of their
+// own, then that many bytes of data and a newline. A path twice is a fatal
+// error.
+func packEntries(t *testing.T, index *localIndex) map[string]packEntry {
+	t.Helper()
+	out := filepath.Join(t.TempDir(), headerPackFile)
+	if err := index.writeHeaderPack(out); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rest, ok := strings.CutPrefix(string(raw), "gohdr 1\n")
+	if !ok {
+		t.Fatalf("not a header pack: %q", raw)
+	}
+	entries := map[string]packEntry{}
+	for rest != "" {
+		var name, mode, size string
+		var found bool
+		if name, rest, found = strings.Cut(rest, "\n"); !found {
+			t.Fatalf("truncated entry %q", name)
+		}
+		if mode, rest, found = strings.Cut(rest, "\n"); !found {
+			t.Fatalf("truncated entry %q", name)
+		}
+		if size, rest, found = strings.Cut(rest, "\n"); !found {
+			t.Fatalf("truncated entry %q", name)
+		}
+		m, err := strconv.ParseUint(mode, 8, 32)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n, err := strconv.Atoi(size)
+		if err != nil || len(rest) < n+1 {
+			t.Fatalf("entry %q: size %q, %d bytes left", name, size, len(rest))
+		}
+		if _, dup := entries[name]; dup {
+			t.Fatalf("entry %q is in the pack twice", name)
+		}
+		entries[name] = packEntry{mode: uint32(m), data: rest[:n]}
+		rest = rest[n+1:]
+	}
+	return entries
+}
+
+// The header pack holds the Go files that symlinks lead to when they lie in no
+// module of the root, as a link of a module whose source holds the trees it
+// replaces and not those of other modules does: the go command opens every
+// Go file of a package, and the plan, which reads the pack alone, fails on a
+// link to nothing. A file in a module of the root is in the pack once, and a
+// link to nothing adds nothing.
+func TestHeaderPackHoldsLinkTargets(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"lib/go.mod":   "module example.com/lib\n\ngo 1.25\n",
+		"lib/lib.go":   "package lib\n",
+		"other/go.mod": "module example.com/other\n\ngo 1.25\n",
+		"other/o.go":   "package lib\n\nimport \"os\"\n\nvar _ = os.Args\n",
+		// In no module of the root:
+		"tests/examples/example_test.go": "package lib_test\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc ExampleAnswer() { fmt.Println(\"body\") }\n",
+		"more/real.go":                   "package lib\n\nimport \"strings\"\n\nvar _ = strings.ToUpper\n",
+	})
+	if err := os.MkdirAll(filepath.Join(root, "mid"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		"lib/example_test.go": "../tests/examples/example_test.go",
+		"lib/chain.go":        "../mid/hop.go",
+		"mid/hop.go":          "../more/real.go",
+		"lib/in.go":           "../other/o.go",
+		"lib/gone.go":         "../missing/gone.go",
+	} {
+		if err := os.Symlink(target, filepath.Join(root, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index, err := indexLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries := packEntries(t, index)
+
+	example, ok := entries["tests/examples/example_test.go"]
+	if !ok || !strings.Contains(example.data, "\"example.com/lib\"") || strings.Contains(example.data, "body") {
+		t.Errorf("the target of a test file's link, in no module, is not in the pack as its header: %+v", example)
+	}
+	for file, imported := range map[string]string{"mid/hop.go": "strings", "more/real.go": "strings"} {
+		if e, ok := entries[file]; !ok || !strings.Contains(e.data, "\""+imported+"\"") {
+			t.Errorf("%s, in a chain of links that leads out of every module, is not in the pack as its header: %+v", file, e)
+		}
+	}
+	if link := entries["lib/example_test.go"]; link.mode&uint32(fs.ModeSymlink) == 0 || link.data != "../tests/examples/example_test.go" {
+		t.Errorf("the test file's link is not in the pack as a link: %+v", link)
+	}
+	if _, ok := entries["other/o.go"]; !ok {
+		t.Errorf("a file of a module of the root is not in the pack")
+	}
+	if _, ok := entries["missing/gone.go"]; ok {
+		t.Errorf("a link to nothing put its target in the pack")
+	}
+
+	// With the module's tree holding the links' targets, nothing is added.
+	inside := writeTree(t, map[string]string{
+		"go.mod":        "module example.com/in\n\ngo 1.25\n",
+		"a.go":          "package in\n",
+		"sub/x_test.go": "package in\n\nimport \"testing\"\n\nfunc TestX(t *testing.T) {}\n",
+	})
+	if err := os.Symlink("sub/x_test.go", filepath.Join(inside, "link_test.go")); err != nil {
+		t.Fatal(err)
+	}
+	insideIndex, err := indexLocal(inside)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for name := range packEntries(t, insideIndex) {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	if want := []string{"a.go", "go.mod", "link_test.go", "sub/x_test.go"}; !slices.Equal(names, want) {
+		t.Errorf("the pack of a root whose links lead inside it holds %q, want %q", names, want)
+	}
+}
+
 // The header pack holds a go.work whole, as it holds go.mod files: the plan
 // follows its replacements to the source's directories.
 func TestHeaderPackHoldsGoWork(t *testing.T) {
