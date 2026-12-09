@@ -77,6 +77,16 @@ type GoDev {
     null
   }
 
+  # Runs each named test of the package at dir, in the module at root, the way
+  # dagger check runs a test, which fails one that did not run. A module's or a
+  # package's test(ws) passes when go test ran none of its tests, as when a
+  # TestMain never calls m.Run or a build constraint leaves the test out.
+  let ranTests(tool: Go!, ws: Workspace!, root: String!, dir: String!, names: [String!]!): Void {
+    let selection = tool.modules(ws).get(key: root).packages(ws).subset(keys: [dir])
+    names.map { name => run(selection.get(key: dir).tests.get(key: name).test(selection: selection)) }
+    null
+  }
+
   # A main package that prints message.
   let goMain(message: String!): String! {
     "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println(\"" + message + "\") }\n"
@@ -1533,11 +1543,18 @@ type GoDev {
   to, root included.
   """
   unprivilegedTestsCheck: Void @check {
+    let userTests = ["TestUser", "TestHome", "TestWritesBesideItself", "TestReadOnlyFile", "TestRunsGo", "TestModCacheWritable"]
     let ordinary = userWorkspace("1001")
-    go(version: "1.27.3").module(ordinary, ".", findUp: false).test(ordinary)
-    go(version: "1.27.3").modules(ordinary).get(key: ".").packages(ordinary).get(key: "sub").tests.test(ordinary)
+    let ordinaryTool = go(version: "1.27.3")
+    ordinaryTool.module(ordinary, ".", findUp: false).test(ordinary)
+    ordinaryTool.modules(ordinary).get(key: ".").packages(ordinary).get(key: "sub").tests.test(ordinary)
+    ranTests(ordinaryTool, ordinary, ".", ".", userTests)
+    ranTests(ordinaryTool, ordinary, ".", "sub", ["TestWritesBesideItselfInSub"])
     let root = userWorkspace("0")
-    go(base: base).module(root, ".", findUp: false).test(root)
+    let rootTool = go(base: base)
+    rootTool.module(root, ".", findUp: false).test(root)
+    ranTests(rootTool, root, ".", ".", userTests)
+    ranTests(rootTool, root, ".", "sub", ["TestWritesBesideItselfInSub"])
     null
   }
 
@@ -1573,10 +1590,12 @@ type GoDev {
       "discovery with -race did not list the cgo package's tests: " + found.join(", "),
     )
     packages.get(key: "c").tests.test(ws)
+    ranTests(raced, ws, ".", "c", ["TestOne", "TestCgoTag"])
     # The racy test passes without -race, and with it fails reporting the data
     # race: the diagnostic is in the failure of the test's own run.
     let plain = go(version: "1.27.3").modules(ws).get(key: ".").packages(ws)
     plain.get(key: "racy").tests.test(ws)
+    ranTests(go(version: "1.27.3"), ws, ".", "racy", ["TestRacy"])
     let failed = {
       run(
         packages.get(key: "racy").tests.get(key: "TestRacy").test(
@@ -1812,11 +1831,7 @@ type GoDev {
     tool.module(ws, ".", findUp: false).test(ws)
     let tests = tool.modules(ws).get(key: ".").packages(ws).get(key: ".").tests
     tests.subset(keys: ["TestNotRoot"]).test(ws)
-    run(
-      tests.get(key: "TestNotRoot").test(
-        selection: tool.module(ws, ".", findUp: false).packages(ws).subset(keys: ["."]),
-      ),
-    )
+    ranTests(tool, ws, ".", ".", ["TestNotRoot", "TestRunsGo", "TestModCacheWritable"])
     let built = tool.modules(ws).get(key: ".").packages(ws).get(key: ".").binary(ws)
     let out = container.from("golang:1.27.3-alpine").withFile("/usr/local/bin/nonroot", built).withExec(["nonroot"]).stdout
     assert(out == "42\n", "the binary built in a base with a user printed: " + out)
