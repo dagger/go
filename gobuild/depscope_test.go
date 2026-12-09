@@ -37,6 +37,7 @@ func TestOutsideImports(t *testing.T) {
 		"another module's internal package":          base + "lib\tl.go\t-\texample.com/x/internal/y\n",
 		"cgo":                                        base + "cgo lib\n",
 		"an embed":                                   base + "embed lib\n",
+		"a symlink whose file parses":                base + "link lib\n",
 		"a header that doesn't parse":                base + "unparsed lib\n",
 		"two package names":                          base + "name\tlib\tother\n",
 		"an imported main package":                   base + "name\tother\tmain\nlib\tl.go\t-\texample.com/m/other\n",

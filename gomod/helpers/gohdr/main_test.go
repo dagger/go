@@ -620,7 +620,9 @@ func TestHdrToolImportsMarks(t *testing.T) {
 		{"go.mod", "644", "module example.com/m\n\ngo 1.22\n"},
 		{"embeds/e.go", "644", "package embeds\n\nimport \"embed\"\n\n//go:embed static\nvar _ embed.FS\n"},
 		{"cgo/c.go", "644", "package cgo\n\n// #include \"../x.h\"\nimport \"C\"\n"},
-		{"links/l.go", strconv.FormatUint(uint64(os.ModeSymlink|0o777), 8), "../plain/p.go"},
+		// A link to a file the pack doesn't hold: TestHdrToolImportsLinks has
+		// the ones it does.
+		{"links/l.go", strconv.FormatUint(uint64(os.ModeSymlink|0o777), 8), "../missing/m.go"},
 		{"plain/p.go", "644", "package plain\n\nimport \"fmt\"\n"},
 		{"tested/t_test.go", "644", "package tested\n\nimport \"embed\"\n\n//go:embed testdata\nvar _ embed.FS\n"},
 	}
@@ -668,6 +670,104 @@ func TestHdrToolImportsMarks(t *testing.T) {
 		}
 		if string(out) != want {
 			t.Errorf("imports %s:\n%s\nwant:\n%s", mode, out, want)
+		}
+	}
+}
+
+// gohdr imports lists a Go file that is a symlink in the pack as the file it
+// leads to, in the link's own directory under its own name, so that what the
+// target imports, constrains, declares and embeds is its package's: the go
+// command reads the target's. Without that, a build never follows the target's
+// imports, as nothing imports the directory the target is in, and the plan
+// fails on a package of a module it didn't download, as etcd's client/v3
+// tests did. A link to nothing the pack holds, or an absolute one, stays
+// without content, and its directory "unparsed". Without tests, a test file's
+// link is left out as a test file is.
+func TestHdrToolImportsLinks(t *testing.T) {
+	dir := buildHdrTool(t)
+	link := strconv.FormatUint(uint64(os.ModeSymlink|0o777), 8)
+	type file struct{ rel, mode, data string }
+	files := []file{
+		{"go.mod", "644", "module example.com/m\n\ngo 1.22\n"},
+		{"a/a.go", "644", "package a\n\nimport \"os\"\n"},
+		// A link to a file of another directory.
+		{"a/n.go", link, "../b/n.go"},
+		// A test link to a constrained file with an embed.
+		{"a/x_test.go", link, "../b/x_test.go"},
+		// A chain: a link to a link to a file.
+		{"a/y_test.go", link, "../c/y_test.go"},
+		// A link to nothing the pack holds.
+		{"a/z_test.go", link, "../nowhere/z_test.go"},
+		{"b/n.go", "644", "package a\n\nimport \"io\"\n"},
+		{"b/x_test.go", "644", "//go:build linux\n\npackage a_test\n\nimport (\n\t\"fmt\"\n\t\"example.com/dep\"\n)\n\n//go:embed data.txt\n"},
+		{"b/y_test.go", "644", "package a_test\n\nimport \"net\"\n"},
+		{"c/y_test.go", link, "../b/y_test.go"},
+		// An absolute link leads where the source is mounted, which no pack says.
+		{"e/e_test.go", link, "/abs/e_test.go"},
+	}
+	var pack bytes.Buffer
+	pack.WriteString("gohdr 1\n")
+	for _, f := range files {
+		fmt.Fprintf(&pack, "%s\n%s\n%d\n%s\n", f.rel, f.mode, len(f.data), f.data)
+	}
+	packPath := filepath.Join(dir, "src.hdr")
+	if err := os.WriteFile(packPath, pack.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for mode, want := range map[string]string{
+		"build": "link a\nlink c\nlink e\n" +
+			"mod . example.com/m\n" +
+			"name\ta\ta\n" +
+			"name\tb\ta\n" +
+			"a\ta.go\t-\tos\n" +
+			"a\tn.go\t-\tio\n" +
+			"b\tn.go\t-\tio\n",
+		"tests": "embed a\nembed b\n" +
+			"link a\nlink c\nlink e\n" +
+			"mod . example.com/m\n" +
+			"name\ta\ta\n" +
+			"name\ta\ta_test\n" +
+			"name\tb\ta\n" +
+			"name\tb\ta_test\n" +
+			"name\tc\ta_test\n" +
+			"unparsed a\nunparsed e\n" +
+			"a\ta.go\t-\tos\n" +
+			"a\tn.go\t-\tio\n" +
+			"a\tx_test.go\tlinux\tfmt example.com/dep\n" +
+			"a\ty_test.go\t-\tnet\n" +
+			"a\tz_test.go\t-\t\n" +
+			"b\tn.go\t-\tio\n" +
+			"b\tx_test.go\tlinux\tfmt example.com/dep\n" +
+			"b\ty_test.go\t-\tnet\n" +
+			"c\ty_test.go\t-\tnet\n" +
+			"e\te_test.go\t-\t\n",
+	} {
+		out, err := exec.Command(filepath.Join(dir, "gohdr"), "imports", packPath, mode).Output()
+		if err != nil {
+			t.Fatalf("imports %s: %v", mode, err)
+		}
+		if string(out) != want {
+			t.Errorf("imports %s:\n%s\nwant:\n%s", mode, out, want)
+		}
+	}
+}
+
+// linkData follows a chain of 40 symlinks to its file, as Linux does, and not
+// one of 41.
+func TestLinkDataChainLimit(t *testing.T) {
+	for links, want := range map[int]bool{1: true, 39: true, 40: true, 41: false, 60: false} {
+		index := map[string]packFile{"file.go": {rel: "file.go", mode: 0o644, data: []byte("package a\n")}}
+		for i := range links {
+			target := fmt.Sprintf("c%d.go", i+1)
+			if i == links-1 {
+				target = "file.go"
+			}
+			rel := fmt.Sprintf("c%d.go", i)
+			index[rel] = packFile{rel: rel, mode: os.ModeSymlink | 0o777, data: []byte(target)}
+		}
+		data, ok := linkData(index, index["c0.go"])
+		if ok != want || (ok && string(data) != "package a\n") {
+			t.Errorf("a chain of %d links: data %q, ok %v, want ok %v", links, data, ok, want)
 		}
 	}
 }

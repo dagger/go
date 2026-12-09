@@ -1069,10 +1069,23 @@ type GoDev {
   linked's Go file, and the test file of its package sub, are links to files of
   a module it replaces, which is in its source, one of them with a name the
   filter that selects it reads as a pattern. The modules replace each other by
-  directory, as etcd's do.
+  directory, as etcd's do. The test file of sub also imports a module that
+  nothing else in the build does, as etcd's client/v3 examples import a metrics
+  module: it comes from a file proxy in the base, and imports a package of a
+  second module, of which sub's own file imports another package. The build has
+  to follow the link's imports to download the first module, so that the plan
+  holds that package of the second; a plan that holds only the other one fails
+  on it.
   """
   testSymlinkCheck: Void @check {
-    let source = directory
+    let dep = directory
+      .withNewFile("go.mod", "module example.com/dep\n\ngo 1.25\n\nrequire example.com/dep2 v1.0.0\n")
+      .withNewFile("dep.go", "package dep\n\nimport \"example.com/dep2/b\"\n\n// Value is what dep2 holds in b.\nconst Value = b.Value\n")
+    let dep2 = directory
+      .withNewFile("go.mod", "module example.com/dep2\n\ngo 1.25\n")
+      .withNewFile("a/a.go", "package a\n\n// Value is a's.\nconst Value = 1\n")
+      .withNewFile("b/b.go", "package b\n\n// Value is b's.\nconst Value = 7\n")
+    let tree = directory
       .withNewFile("go.work", "go 1.27\n\nuse (\n\t./app\n\t./lib\n\t./linked\n\t./shared\n\t./tests\n)\n")
       .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.27\n\nrequire (\n\texample.com/lib v0.0.0\n\texample.com/linked v0.0.0\n)\n\nreplace (\n\texample.com/lib => ../lib\n\texample.com/linked => ../linked\n)\n")
       .withNewFile("app/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n\t\"example.com/linked\"\n)\n\nfunc main() { fmt.Println(lib.Answer, linked.Extra) }\n")
@@ -1083,15 +1096,28 @@ type GoDev {
       .withSymlink("../tests/examples/example_test.go", "lib/example_test.go")
       .withNewFile("tests/go.mod", "module example.com/tests\n\ngo 1.27\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n")
       .withNewFile("tests/examples/example_test.go", "package lib_test\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc ExampleAnswer() {\n\tfmt.Println(lib.Answer)\n\t// Output: 42\n}\n")
-      .withNewFile("linked/go.mod", "module example.com/linked\n\ngo 1.27\n\nrequire example.com/shared v0.0.0\n\nreplace example.com/shared => ../shared\n")
+      .withNewFile("linked/go.mod", "module example.com/linked\n\ngo 1.27\n\nrequire (\n\texample.com/dep v1.0.0\n\texample.com/dep2 v1.0.0\n\texample.com/shared v0.0.0\n)\n\nreplace example.com/shared => ../shared\n")
       .withNewFile("linked/linked.go", "package linked\n\n// Name is the package's own.\nconst Name = \"linked\"\n")
       .withSymlink("../shared/_extra[1].go", "linked/extra.go")
-      .withNewFile("linked/sub/sub.go", "package sub\n\n// Name is the package's own.\nconst Name = \"sub\"\n")
+      .withNewFile("linked/sub/sub.go", "package sub\n\nimport _ \"example.com/dep2/a\"\n\n// Name is the package's own.\nconst Name = \"sub\"\n")
       .withSymlink("../../shared/sub_test.go", "linked/sub/sub_test.go")
       .withNewFile("shared/go.mod", "module example.com/shared\n\ngo 1.27\n")
       .withNewFile("shared/_extra[1].go", "package linked\n\n// Extra is what a link leads to.\nconst Extra = 1\n")
-      .withNewFile("shared/sub_test.go", "package sub\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n)\n\nfunc TestSub(t *testing.T) {\n\tif Name != \"sub\" {\n\t\tt.Fatal(Name)\n\t}\n}\n\nfunc ExampleName() {\n\tfmt.Println(Name)\n\t// Output: sub\n}\n")
+      .withNewFile("shared/sub_test.go", "package sub\n\nimport (\n\t\"fmt\"\n\t\"testing\"\n\n\t\"example.com/dep\"\n)\n\nfunc TestSub(t *testing.T) {\n\tif Name != \"sub\" || dep.Value != 7 {\n\t\tt.Fatal(Name, dep.Value)\n\t}\n}\n\nfunc ExampleName() {\n\tfmt.Println(Name)\n\t// Output: sub\n}\n")
+    # The proxy serves the two modules as go mod download fetches them, and
+    # linked's go.sum is written from them, in a copy: go mod tidy would
+    # also drop the requirement of shared, which no package of it is imported.
+    let made = container.from("golang:1.27.3-alpine")
+      .withExec(["apk", "add", "--no-cache", "zip"])
+      .withDirectory("/z/example.com/dep@v1.0.0", dep)
+      .withDirectory("/z/example.com/dep2@v1.0.0", dep2)
+      .withDirectory("/ws", tree)
+      .withExec(["sh", "-c", "set -e; cd /z; for n in dep dep2; do p=/proxy/example.com/$n/@v; mkdir -p $p; zip -qr $p/v1.0.0.zip example.com/$n@v1.0.0; cp example.com/$n@v1.0.0/go.mod $p/v1.0.0.mod; printf 'v1.0.0\\n' > $p/list; printf '{\"Version\":\"v1.0.0\"}' > $p/v1.0.0.info; done; mkdir /tidy; cp -a /ws/. /tidy/; cd /tidy/linked; GOWORK=off GOPROXY=file:///proxy GOSUMDB=off go mod tidy; cp go.sum /ws/linked/go.sum"])
+    let source = made.directory("/ws")
     let image = container.from("golang:1.27.3-alpine")
+      .withDirectory("/proxy", made.directory("/proxy"))
+      .withEnvVariable("GOPROXY", "file:///proxy")
+      .withEnvVariable("GOSUMDB", "off")
     # What plain go makes of it, so the fixture is one go accepts.
     let plain = image
       .withDirectory("/src", source)
