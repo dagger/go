@@ -69,6 +69,45 @@ func TestLinkTargets(t *testing.T) {
 	}
 }
 
+// The test main of a package is written from its test files whole, so a test
+// file that is a symlink brings what it leads to, through its chain, and not
+// the links of other files or directories, or the test files that the
+// directory's own pattern matches already.
+func TestTestLinkTargets(t *testing.T) {
+	symlinks := parseSymlinks("client/v3/example_test.go\ttests/examples/example[1]_test.go\n" +
+		"client/v3/chain_test.go\tmid/hop_test.go\tshared/chain_test.go\n" +
+		"client/v3/twin_test.go\ttests/examples/example[1]_test.go\n" +
+		"client/v3/same_test.go\tclient/v3/other_test.go\n" +
+		"client/v3/extra.go\tshared/extra.go\n" +
+		"client/v3/sub/sub_test.go\tshared/sub_test.go\n" +
+		"other/o_test.go\tshared/o_test.go\n")
+	got := testLinkTargets([]string{"client/v3"}, symlinks)
+	want := []string{`mid/hop_test.go`, `shared/chain_test.go`, `tests/examples/example\[1\]_test.go`}
+	if !slices.Equal(got, want) {
+		t.Errorf("testLinkTargets = %q, want %q", got, want)
+	}
+	if got := testLinkTargets([]string{"client/v3", "other"}, symlinks); !slices.Contains(got, "shared/o_test.go") || len(got) != 4 {
+		t.Errorf("testLinkTargets of two directories = %q, want the targets of both", got)
+	}
+	// A package at the root of the source has the directory "", as testmains is
+	// given it, and its files are in ".".
+	atRoot := parseSymlinks("example_test.go\tsub/_example_test.go\n" +
+		"twin_test.go\tsame_test.go\n" +
+		"client/v3/example_test.go\ttests/x_test.go\n")
+	if got, want := testLinkTargets([]string{""}, atRoot), []string{"sub/_example_test.go"}; !slices.Equal(got, want) {
+		t.Errorf("testLinkTargets of the root directory = %q, want %q", got, want)
+	}
+	if got, want := testLinkTargets([]string{"."}, atRoot), []string{"sub/_example_test.go"}; !slices.Equal(got, want) {
+		t.Errorf("testLinkTargets of \".\" = %q, want %q", got, want)
+	}
+	if got := testLinkTargets([]string{"app"}, symlinks); len(got) != 0 {
+		t.Errorf("a directory without a test file that is a symlink selected %q", got)
+	}
+	if got := testLinkTargets([]string{"client/v3"}, nil); len(got) != 0 {
+		t.Errorf("a source without symlinks selected %q", got)
+	}
+}
+
 // selection of a package that holds no symlink is what it was: the files'
 // directory and the files, relative to it. With one, it reaches what the
 // link leads to, whatever the directory, and escapes the target's name for

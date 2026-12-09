@@ -1139,24 +1139,28 @@ type GoDev {
     let onlyOut = image.withFile("/usr/local/bin/only", only).withExec(["only"]).stdout
     assert(onlyOut == "1\n", "the binary of the package that imports only linked printed: " + onlyOut)
     tool.module(ws, "app", findUp: false).test(ws)
-    # lib's own tests, as a module's test runs them and as a check runs one:
-    # the package holds a link to a file of a module lib doesn't replace, so
-    # lib's source has to hold that file, or the go command fails to read the
-    # package's directory, whichever test it runs.
+    # Each test below runs through the path a check takes, which fails a test
+    # that didn't run: module.test and a package's tests' test pass one that
+    # didn't, so a test of a linked file run through them proves only that the
+    # package builds.
+    #
+    # lib's own tests: the package holds a link to a file of a module lib
+    # doesn't replace, so lib's source has to hold that file, or the go
+    # command fails to read the package's directory, whichever test it runs.
+    # TestLib is in a regular file; ExampleAnswer is in the linked one.
     tool.module(ws, "lib", findUp: false).test(ws)
     let libTests = tool.modules(ws).get(key: "lib").packages(ws).get(key: "lib").tests
-    assert(libTests.keys.contains("TestLib"), "lib's test wasn't discovered: " + libTests.keys.join(", "))
-    run(
-      libTests.get(key: "TestLib").test(
-        selection: tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"]),
-      ),
-    )
-    # The package whose test file is a link: its own tests, the example in
-    # the linked file included.
+    let libSelection = tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"])
+    assert(libTests.keys.contains("TestLib") and libTests.keys.contains("ExampleAnswer"), "the tests of lib weren't all discovered: " + libTests.keys.join(", "))
+    run(libTests.get(key: "TestLib").test(selection: libSelection))
+    run(libTests.get(key: "ExampleAnswer").test(selection: libSelection))
+    # The package whose test file is a link: both tests of the linked file.
     tool.module(ws, "linked", findUp: false).test(ws)
     let sub = tool.modules(ws).get(key: "linked").packages(ws).get(key: "linked/sub")
+    let subSelection = tool.module(ws, "linked", findUp: false).packages(ws).subset(keys: ["linked/sub"])
     assert(sub.tests.keys.contains("TestSub") and sub.tests.keys.contains("ExampleName"), "the tests of the linked file weren't all discovered: " + sub.tests.keys.join(", "))
-    sub.tests.subset(keys: ["ExampleName"]).test(ws)
+    run(sub.tests.get(key: "TestSub").test(selection: subSelection))
+    run(sub.tests.get(key: "ExampleName").test(selection: subSelection))
     null
   }
 

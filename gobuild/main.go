@@ -1774,13 +1774,20 @@ func (b *build) planWith(ctx context.Context, headers *dagger.File, goCmd string
 // the work directory of the block that links it, as numbered in the plan,
 // which is the same go test command. It reads the plan's view of the source
 // with pkgs' own test files whole, as the test names and examples come from
-// them, so it runs again when they change.
+// them, so it runs again when they change. A test file that is a symlink is
+// whole with what it leads to (testLinkTargets): the tests are in the target,
+// which the plan's view holds as its header.
 func (b *build) testmains(ctx context.Context, headers *dagger.File, flags, pkgs, dirs, links []string) func(id string) (*dagger.File, error) {
 	written := sync.OnceValues(func() (*dagger.Directory, error) {
+		symlinks, err := b.symlinks()
+		if err != nil {
+			return nil, fmt.Errorf("source symlinks: %w", withStderr(err))
+		}
 		var include []string
 		for _, dir := range dirs {
 			include = append(include, path.Join(dir, "*_test.go"))
 		}
+		include = append(include, testLinkTargets(dirs, symlinks)...)
 		tests := b.src.Filter(dagger.DirectoryFilterOpts{Include: include})
 		cmd := []string{"go", "test", "-c", "-work", "-toolexec=false"}
 		cmd = append(cmd, flags...)

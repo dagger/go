@@ -464,6 +464,34 @@ func linkTargets(files []string, symlinks map[string][]string) []string {
 	return targets
 }
 
+// testLinkTargets are the filter patterns of the files that the symlinks
+// among the *_test.go files of dirs lead to (linkTargets), each matching one
+// path as written (literalPatterns), less the test files of dirs, which their
+// own pattern matches. The test main of a package is written from its test
+// files whole, so a test file that is a link needs what it leads to whole,
+// where the plan's view of the source holds it as a header.
+func testLinkTargets(dirs []string, symlinks map[string][]string) []string {
+	// A directory at the root of the source is "" in dirs, and "." as a file's.
+	own := func(file string) bool {
+		return strings.HasSuffix(file, "_test.go") &&
+			slices.ContainsFunc(dirs, func(dir string) bool { return path.Clean(dir) == path.Dir(file) })
+	}
+	var links []string
+	for link := range symlinks {
+		if own(link) {
+			links = append(links, link)
+		}
+	}
+	sort.Strings(links)
+	var targets []string
+	for _, target := range linkTargets(links, symlinks) {
+		if !own(target) {
+			targets = append(targets, target)
+		}
+	}
+	return literalPatterns(targets)
+}
+
 // fileTree is a directory holding files from dir, the module cache, at the
 // same paths. Each file is read on its own from the evaluated cache, so it
 // is keyed by its content, and so is the tree. A selection made from the
