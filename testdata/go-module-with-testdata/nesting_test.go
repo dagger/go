@@ -147,6 +147,11 @@ func TestDaggerSessionAvailableFromGoTest(t *testing.T) {
 	if !contains(entries, "go.mod") || !contains(entries, "testdata/") {
 		t.Fatalf("unexpected nested Dagger host directory entries: %v", entries)
 	}
+	// A test that serves a Dagger module reads its config, which no source
+	// pattern or directive names: here the one above this module.
+	if _, err := os.Stat("../../dagger-module.toml"); err != nil {
+		t.Fatal(err)
+	}
 
 	if result.Data.CurrentWorkspace.ID == "" {
 		t.Fatal("nested Dagger workspace did not return an ID")

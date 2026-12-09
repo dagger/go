@@ -331,10 +331,51 @@ func TestDiscoveryIndexOrdersNestedModuleByWorkspacePath(t *testing.T) {
 	}
 }
 
+// The index lists the modules with a go:generate line, in module order, so a
+// listing of generators reads the catalogues of those and no others. A
+// directive counts in a test file too, and does not without a command, with a
+// space after the slashes, or under testdata.
+func TestDiscoveryIndexListsModulesWithGenerate(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.mod":            "module example.com/root\n\ngo 1.26.1\n",
+		"main.go":           "package main\n\n//go:generate go version\nfunc main() {}\n",
+		"a/go.mod":          "module example.com/a\n\ngo 1.26.1\n",
+		"a/a.go":            "package a\n\n//go:generate go version\n",
+		"b/go.mod":          "module example.com/b\n\ngo 1.26.1\n",
+		"b/b_test.go":       "package b\nimport \"testing\"\nfunc TestB(t *testing.T) {}\n",
+		"c/go.mod":          "module example.com/c\n\ngo 1.26.1\n",
+		"c/sub/c_test.go":   "package sub\nimport \"testing\"\n//go:generate go version\nfunc TestC(t *testing.T) {}\n",
+		"d/go.mod":          "module example.com/d\n\ngo 1.26.1\n",
+		"d/d.go":            "package d\n\n//go:generate\n// go:generate go version\n",
+		"e/go.mod":          "module example.com/e\n\ngo 1.26.1\n",
+		"e/testdata/gen.go": "package ignored\n\n//go:generate go version\n",
+	})
+	output := t.TempDir()
+	if err := runAll([]string{"--root", root, "--output-dir", output}); err != nil {
+		t.Fatal(err)
+	}
+	catalog := readDiscoveryCatalog(t, output)
+	// The list is in the roots' order, which sorts each root's go.mod: the
+	// root module "." comes after "a" and "c".
+	var want []string
+	for _, root := range catalog.Roots {
+		if root == "." || root == "a" || root == "c" {
+			want = append(want, root)
+		}
+	}
+	if len(want) != 3 {
+		t.Fatalf("roots = %q; want \".\", \"a\" and \"c\" among them", catalog.Roots)
+	}
+	if !slices.Equal(catalog.Generators, want) {
+		t.Errorf("modules with a go:generate line = %q; want %q, the roots' order", catalog.Generators, want)
+	}
+}
+
 type completeDiscoveryCatalog struct {
-	Roots    []string
-	Modules  map[string][]string
-	Packages map[string][]discoveryPackage
+	Roots      []string
+	Generators []string
+	Modules    map[string][]string
+	Packages   map[string][]discoveryPackage
 }
 
 func catalogPackage(t *testing.T, catalog completeDiscoveryCatalog, module, directory string) discoveryPackage {
@@ -359,7 +400,8 @@ func readDiscoveryCatalog(t *testing.T, output string) completeDiscoveryCatalog 
 		t.Fatal(err)
 	}
 	complete := completeDiscoveryCatalog{
-		Roots: catalog.Roots, Modules: map[string][]string{}, Packages: map[string][]discoveryPackage{},
+		Roots: catalog.Roots, Generators: catalog.Generators,
+		Modules: map[string][]string{}, Packages: map[string][]discoveryPackage{},
 	}
 	for root, ordinal := range catalog.Modules {
 		data, err := os.ReadFile(filepath.Join(output, discoveryModulesDir, strconv.Itoa(ordinal)+".json"))
@@ -540,5 +582,42 @@ func TestHeaderPackHoldsGoWork(t *testing.T) {
 	}
 	if want := fmt.Sprintf("go.work\n644\n%d\n%s\n", len(work), work); !strings.Contains(string(data), want) {
 		t.Errorf("the header pack doesn't hold go.work whole:\n%s", data)
+	}
+}
+
+// A build's source is scanned for its headers alone, and holds what the
+// workspace's scan holds of the same files.
+func TestHeadersOnlyWritesTheScansPack(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.mod":   "module example.com/root\n\ngo 1.26.1\n",
+		"main.go":  "package main\n\nimport \"fmt\"\n\nfunc main() { fmt.Println() }\n",
+		"a/go.mod": "module example.com/a\n\ngo 1.26.1\n",
+		"a/a.go":   "package a\n\n//go:embed data\nvar data string\n",
+		"a/data":   "data\n",
+	})
+	scan, headers := t.TempDir(), filepath.Join(t.TempDir(), "output")
+	if err := runAll([]string{"--root", root, "--output-dir", scan}); err != nil {
+		t.Fatal(err)
+	}
+	if err := runAll([]string{"--headers-only", "--root", root, "--output-dir", headers}); err != nil {
+		t.Fatal(err)
+	}
+	written, err := os.ReadDir(headers)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(written) != 1 || written[0].Name() != headerPackFile {
+		t.Fatalf("wrote %v, want only %s", written, headerPackFile)
+	}
+	var packs [2]string
+	for i, dir := range []string{scan, headers} {
+		data, err := os.ReadFile(filepath.Join(dir, headerPackFile))
+		if err != nil {
+			t.Fatal(err)
+		}
+		packs[i] = string(data)
+	}
+	if packs[0] != packs[1] || !strings.Contains(packs[1], "a/a.go\n") {
+		t.Errorf("the header pack alone differs from the scan's:\n%q\n%q", packs[0], packs[1])
 	}
 }
