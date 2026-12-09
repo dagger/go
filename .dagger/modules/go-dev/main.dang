@@ -985,6 +985,41 @@ type GoDev {
     null
   }
 
+  """
+  A go.work workspace whose main module imports a package of another, whose
+  example test is a symlink to a file of a third module, as etcd's client/v3
+  examples are, builds and tests as plain go does: the go command opens every
+  Go file of a package it loads, test files included, so the plan holds what
+  the link leads to, though no package the build reads is in that directory.
+  The modules replace each other by directory, as etcd's do.
+  """
+  testSymlinkCheck: Void @check {
+    let source = directory
+      .withNewFile("go.work", "go 1.27\n\nuse (\n\t./app\n\t./lib\n\t./tests\n)\n")
+      .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.27\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n")
+      .withNewFile("app/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc main() { fmt.Println(lib.Answer) }\n")
+      .withNewFile("app/main_test.go", "package main\n\nimport (\n\t\"testing\"\n\n\t\"example.com/lib\"\n)\n\nfunc TestAnswer(t *testing.T) {\n\tif lib.Answer != 42 {\n\t\tt.Fatal(lib.Answer)\n\t}\n}\n")
+      .withNewFile("lib/go.mod", "module example.com/lib\n\ngo 1.27\n")
+      .withNewFile("lib/lib.go", "package lib\n\n// Answer is the answer.\nconst Answer = 42\n")
+      .withSymlink("../tests/examples/example_test.go", "lib/example_test.go")
+      .withNewFile("tests/go.mod", "module example.com/tests\n\ngo 1.27\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n")
+      .withNewFile("tests/examples/example_test.go", "package lib_test\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc ExampleAnswer() {\n\tfmt.Println(lib.Answer)\n\t// Output: 42\n}\n")
+    let image = container.from("golang:1.27.3-alpine")
+    # What plain go makes of it, so the fixture is one go accepts.
+    let plain = image
+      .withDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test ./app ./lib"])
+    assert(plain.stdout.contains("42\n"), "plain go printed: " + plain.stdout)
+    let ws = source.asWorkspace
+    let tool = go(base: image)
+    let built = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
+    let out = image.withFile("/usr/local/bin/app", built).withExec(["app"]).stdout
+    assert(out == "42\n", "the binary built from the workspace printed: " + out)
+    tool.module(ws, "app", findUp: false).test(ws)
+    null
+  }
+
   # What the binary of tree's root package, built in base, prints.
   let stampedSaid(base: Container!, tree: Directory!): String! {
     let ws = tree.asWorkspace

@@ -609,3 +609,135 @@ func TestHdrToolImportsMarks(t *testing.T) {
 		}
 	}
 }
+
+// A symlinked test file of a directory the plan reads is unpacked with what
+// it leads to, though that is a Go file of a directory the plan doesn't read:
+// the go command opens every Go file of a package it loads, a build without
+// tests included, so a link to a file that isn't there fails the build, as
+// etcd's client/v3 examples, links to its tests module, did. What a link the
+// plan doesn't keep leads to stays out, and so, without tests, does a test
+// file's link and what it leads to.
+func TestHdrToolSubsetLinkTargets(t *testing.T) {
+	dir := buildHdrTool(t)
+	gohdr := filepath.Join(dir, "gohdr")
+	link := strconv.FormatUint(uint64(os.ModeSymlink|0o777), 8)
+	type entry struct{ mode, data string }
+	files := map[string]entry{
+		"go.mod":     {"644", "module m\n"},
+		"lib/lib.go": {"644", "package lib\n"},
+		// A link of a directory the plan reads, to a directory it doesn't.
+		"lib/example_test.go":      {link, "../examples/example_test.go"},
+		"examples/example_test.go": {"644", "package lib_test\n\nimport \"m/lib\"\n"},
+		// A chain of links, one of them in a directory the plan doesn't read.
+		"lib/chain_test.go":      {link, "../mid/hop_test.go"},
+		"mid/hop_test.go":        {link, "../examples/chain_test.go"},
+		"examples/chain_test.go": {"644", "package lib_test\n\nimport \"fmt\"\n"},
+		// A link of a directory the plan doesn't read leads nowhere it reads.
+		"unread/link_test.go":        {link, "../examples/unlinked_test.go"},
+		"examples/unlinked_test.go":  {"644", "package lib_test\n"},
+		"examples/unrelated_test.go": {"644", "package lib_test\n"},
+		"unread/deep/deep.go":        {"644", "package deep\n"},
+	}
+	names := make([]string, 0, len(files))
+	for f := range files {
+		names = append(names, f)
+	}
+	sort.Strings(names)
+	writePack := func(name string, files map[string]entry) string {
+		var pack bytes.Buffer
+		pack.WriteString("gohdr 1\n")
+		for _, f := range names {
+			fmt.Fprintf(&pack, "%s\n%s\n%d\n%s\n", f, files[f].mode, len(files[f].data), files[f].data)
+		}
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, pack.Bytes(), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	run := func(args ...string) {
+		t.Helper()
+		if out, err := exec.Command(gohdr, args...).CombinedOutput(); err != nil {
+			t.Fatalf("gohdr %s: %v\n%s", strings.Join(args, " "), err, out)
+		}
+	}
+	packPath := writePack("src.hdr", files)
+	dirs := filepath.Join(dir, "dirs")
+	if err := os.WriteFile(dirs, []byte("lib"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Both ways a plan reads the pack: unpacked with the directories, and
+	// from the subset of them.
+	run("unpack", packPath, filepath.Join(dir, "direct"), os.DevNull, dirs)
+	run("subset", packPath, filepath.Join(dir, "plan.hdr"), os.DevNull, dirs)
+	run("unpack", filepath.Join(dir, "plan.hdr"), filepath.Join(dir, "staged"), os.DevNull)
+	for _, root := range []string{"direct", "staged"} {
+		for _, f := range []string{"lib/example_test.go", "lib/chain_test.go"} {
+			// Stat follows the link: it fails for one to nothing.
+			if _, err := os.Stat(filepath.Join(dir, root, f)); err != nil {
+				t.Errorf("%s: %s is a link to nothing: %v", root, f, err)
+			}
+		}
+		for link, target := range map[string]string{
+			"lib/example_test.go": "examples/example_test.go",
+			"lib/chain_test.go":   "examples/chain_test.go",
+		} {
+			if got, err := os.ReadFile(filepath.Join(dir, root, link)); err != nil || string(got) != files[target].data {
+				t.Errorf("%s: %s reads %q, %v, want %q", root, link, got, err, files[target].data)
+			}
+		}
+		// What a link leads to is the file itself, whole, and the link that
+		// a chain passes through is unpacked too.
+		if _, err := os.Lstat(filepath.Join(dir, root, "mid/hop_test.go")); err != nil {
+			t.Errorf("%s: a link on a chain was left out: %v", root, err)
+		}
+		// Nothing else of the directories the plan doesn't read.
+		for _, f := range []string{"examples/unrelated_test.go", "examples/unlinked_test.go", "unread/link_test.go", "unread/deep/deep.go"} {
+			if _, err := os.Lstat(filepath.Join(dir, root, f)); err == nil {
+				t.Errorf("%s: %s was unpacked, which no link the plan keeps leads to", root, f)
+			}
+		}
+	}
+
+	// Without tests, a test file a plan doesn't compile isn't kept, nor
+	// what it links to.
+	run("subset", packPath, filepath.Join(dir, "notests.hdr"), os.DevNull, dirs, "notests")
+	run("unpack", filepath.Join(dir, "notests.hdr"), filepath.Join(dir, "notests"), os.DevNull)
+	for _, f := range []string{"lib/example_test.go", "lib/chain_test.go", "mid/hop_test.go", "examples/example_test.go", "examples/chain_test.go"} {
+		if _, err := os.Lstat(filepath.Join(dir, "notests", f)); err == nil {
+			t.Errorf("without tests, %s was unpacked", f)
+		}
+	}
+
+	// The subset follows what the plan reads: a change to what a kept link
+	// leads to changes it, and one to any other file doesn't, what a link
+	// the plan doesn't keep leads to included.
+	read := func(p string) string {
+		t.Helper()
+		data, err := os.ReadFile(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	planned := read(filepath.Join(dir, "plan.hdr"))
+	for _, c := range []struct {
+		file    string
+		changes bool
+	}{
+		{"examples/example_test.go", true},
+		{"examples/chain_test.go", true},
+		{"examples/unlinked_test.go", false},
+		{"examples/unrelated_test.go", false},
+		{"unread/deep/deep.go", false},
+	} {
+		changed := maps.Clone(files)
+		e := changed[c.file]
+		e.data += "import _ \"os\"\n"
+		changed[c.file] = e
+		run("subset", writePack("changed.hdr", changed), filepath.Join(dir, "changed-plan.hdr"), os.DevNull, dirs)
+		if got := read(filepath.Join(dir, "changed-plan.hdr")) != planned; got != c.changes {
+			t.Errorf("a change to %s changed the subset: %v, want %v", c.file, got, c.changes)
+		}
+	}
+}
