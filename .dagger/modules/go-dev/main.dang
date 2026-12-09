@@ -177,6 +177,78 @@ type GoDev {
     null
   }
 
+  # A module at dir, with one test.
+  let withTestedModule(files: Directory!, dir: String!): Directory! {
+    let at = if (dir == ".") { "" } else { dir + "/" }
+    files
+      .withNewFile(at + "go.mod", "module example.com/m" + dir.replaceMatches(`[^a-z]`, with: "") + "\n\ngo 1.27.3\n")
+      .withNewFile(at + "m_test.go", "package m\n\nimport \"testing\"\n\nfunc TestM(t *testing.T) {}\n")
+  }
+
+  # The module roots whose tests the test setting selects, as skipTest and as
+  # the packages a module offers say, which must agree.
+  let testedRoots(tool: Go!, ws: Workspace!): [String!]! {
+    let roots = pathsOf(tool.modules(ws).list.{{path}})
+    let viaSkip = roots.filter { root => tool.module(ws, root, findUp: false).skipTest(ws) == false }
+    let viaPackages = roots.filter { root => tool.modules(ws).get(key: root).packages(ws).keys.length > 0 }
+    assert(
+      viaSkip == viaPackages,
+      "skipTest selected " + viaSkip.join(", ") + " but the packages' tests are in " + viaPackages.join(", "),
+    )
+    viaSkip
+  }
+
+  let want(name: String!, got: [String!]!, expected: [String!]!): Void {
+    assert(got == expected, name + " tested " + got.join(", ") + ", not " + expected.join(", "))
+  }
+
+  """
+  By default the modules tested are those go test ./... walks into: not a
+  module under a directory named testdata or vendor, or starting with "." or
+  "_", below the directory dagger runs from. "**" keeps every module, a
+  named path selects its modules whatever they are called, and a list of only
+  exclusions starts from the default. Discovery still reports every module.
+  """
+  ignoredModulesCheck: Void @check {
+    let all = [".", ".hidden", "_tools", "svc", "testdata/x", "vendor/y"]
+    let ws = all.reduce(directory) { files, dir => withTestedModule(files, dir) }.asWorkspace
+    assert(
+      pathsOf(go(version: "1.27.3").modules(ws).list.{{path}}) == all,
+      "discovery did not report every module: " + pathsOf(go(version: "1.27.3").modules(ws).list.{{path}}).join(", "),
+    )
+
+    want("the default", testedRoots(go(version: "1.27.3"), ws), [".", "svc"])
+    want("./...", testedRoots(go(version: "1.27.3", test: ["./..."]), ws), [".", "svc"])
+    want("**", testedRoots(go(version: "1.27.3", test: ["**"]), ws), all)
+    want(
+      "./... with named modules",
+      testedRoots(go(version: "1.27.3", test: ["./...", ".hidden", "testdata"]), ws),
+      [".", ".hidden", "svc", "testdata/x"],
+    )
+    want("a named module alone", testedRoots(go(version: "1.27.3", test: ["svc"]), ws), ["svc"])
+    want("only an exclusion", testedRoots(go(version: "1.27.3", test: ["!svc"]), ws), ["."])
+    let none: [String!]! = []
+    want("everything excluded", testedRoots(go(version: "1.27.3", test: ["!**"]), ws), none)
+
+    # Only the elements below the directory dagger runs from count, as for
+    # go test ./...: in a hidden module, or beside a testdata directory, the
+    # modules there are tested.
+    let hidden = ws.withWorkdir(".hidden")
+    want("from a hidden module", testedRoots(go(version: "1.27.3"), hidden), [".hidden"])
+    let beside = ws.withWorkdir("testdata")
+    want("from above a testdata module", testedRoots(go(version: "1.27.3"), beside), [".", "testdata/x"])
+
+    # A module beside the working directory is reached only by naming it, and
+    # judged from the workspace root; the enclosing module is not skipped.
+    let inSvc = ws.withWorkdir("svc")
+    let named = go(version: "1.27.3")
+    assert(named.module(inSvc, ".hidden", findUp: false).skipTest(inSvc), "a hidden module beside the working directory was tested")
+    assert(named.module(inSvc, "testdata/x", findUp: false).skipTest(inSvc), "a testdata module beside the working directory was tested")
+    assert(named.module(inSvc, "svc", findUp: false).skipTest(inSvc) == false, "the module in the working directory was skipped")
+    assert(named.module(inSvc, ".", findUp: false).skipTest(inSvc) == false, "the module enclosing the working directory was skipped")
+    null
+  }
+
   """
   Packages form a collection keyed by workspace directory. get and list build
   the packages at those keys; subset keeps parent order, rejects unknown and
@@ -237,7 +309,7 @@ type GoDev {
   """
   testsCollectionCheck(ws: Workspace!): Void @check {
     let modPath = "testdata/go-module-with-testdata"
-    let tool = go(version: "1.27.3")
+    let tool = go(version: "1.27.3", test: ["**"])
     let packages = tool.modules(ws).get(key: modPath).packages(ws)
     assert(containsPath(packages.keys, modPath), "package discovery missed " + modPath)
     let tests = packages.get(key: modPath).tests
@@ -263,7 +335,7 @@ type GoDev {
       tool.modules(ws).get(key: noPackagesFixturePath).packages(ws).keys.length == 0,
       "a directory with no tests became a package",
     )
-    let skipped = go(version: "1.27.3", test: ["!" + modPath]).modules(ws).get(key: modPath).packages(ws).keys
+    let skipped = go(version: "1.27.3", test: ["**", "!" + modPath]).modules(ws).get(key: modPath).packages(ws).keys
     assert(containsPath(skipped, modPath) == false, "a skipped module offered its test package")
 
     # Names come from the source: tests, fuzz targets and examples with an
@@ -579,7 +651,7 @@ type GoDev {
   Cgo C++ source is mounted and linked when running Go tests.
   """
   cgoCxxCheck(ws: Workspace!): Void @check {
-    let mod = go(base: cgoCxxBase).module(ws, cgoCxxFixturePath)
+    let mod = go(base: cgoCxxBase, test: ["**"]).module(ws, cgoCxxFixturePath)
     mod.test(ws)
   }
 
@@ -864,7 +936,7 @@ type GoDev {
   is downloaded, as the fixture's dependency exists nowhere else.
   """
   vendoredCheck(ws: Workspace!): Void @check {
-    let mod = go.module(ws, vendoredFixturePath)
+    let mod = go(test: ["**"]).module(ws, vendoredFixturePath)
     mod.test(ws)
     let said = mod
       .base(ws)
@@ -2141,7 +2213,7 @@ type GoDev {
   source files without a custom base container.
   """
   goflagsCheck(ws: Workspace!): Void @check {
-    let tool = go(version: "1.27.3", goflags: "-tags=extended")
+    let tool = go(version: "1.27.3", goflags: "-tags=extended", test: ["**"])
     assert(
       tool.goflags == "-tags=extended",
       "constructor did not expose goflags: " + (tool.goflags ?? "<null>"),
@@ -2228,7 +2300,7 @@ type GoDev {
   again under another name.
   """
   mountPathCheck(ws: Workspace!): Void @check {
-    let mod = go(version: "1.27.3", mountPath: "/src/hugo").module(ws, mountPathFixturePath)
+    let mod = go(version: "1.27.3", mountPath: "/src/hugo", test: ["**"]).module(ws, mountPathFixturePath)
     assert(
       mod.mountPath == "/src/hugo",
       "module did not expose the configured mount path: " + mod.mountPath,
@@ -2270,7 +2342,7 @@ type GoDev {
     # the check exercises failure naming without reporting a failed test.
     let failing = noPackagesFixturePath
     let passing = "testdata/go-module-with-testdata"
-    let single = { go(version: "1.27.3").module(ws, failing).test(ws); "no failure" } rescue {
+    let single = { go(version: "1.27.3", test: ["**"]).module(ws, failing).test(ws); "no failure" } rescue {
       err: Error => err.message
     }
     assert(
@@ -2278,7 +2350,7 @@ type GoDev {
       "single module failure did not name the module: " + single,
     )
 
-    let passed = { go(version: "1.27.3").module(ws, passing).test(ws); "no failure" } rescue {
+    let passed = { go(version: "1.27.3", test: ["**"]).module(ws, passing).test(ws); "no failure" } rescue {
       err: Error => err.message
     }
     assert(passed == "no failure", "a passing module failed: " + passed)
@@ -2369,6 +2441,7 @@ type GoDev {
   baseCheck(ws: Workspace!): Void @check {
     let tool = go(
       base: base,
+      test: ["**"],
     )
     let mod = tool.module(ws, baseFixturePath)
 
@@ -2431,7 +2504,7 @@ type GoDev {
   Per-module introspection fields must expose the source selection intermediates.
   """
   moduleIntrospectionCheck(ws: Workspace!): Void @check {
-    let mod = go(version: "1.27.3").module(ws, "testdata/go-module-with-testdata/testdata")
+    let mod = go(version: "1.27.3", test: ["**"]).module(ws, "testdata/go-module-with-testdata/testdata")
 
     assert(
       go.version == null,
@@ -2574,7 +2647,7 @@ type GoDev {
 
     let skipped = tool.module(ws, "testdata/go-module-excluded")
     assert(
-      skipped.skipTest,
+      skipped.skipTest(ws),
       "module did not detect test skip config",
     )
     assert(
@@ -2584,7 +2657,7 @@ type GoDev {
 
     let treeSkipped = tool.module(ws, "testdata/go-module-skip-tree/nested")
     assert(
-      treeSkipped.skipTest,
+      treeSkipped.skipTest(ws),
       "nested module did not inherit test skip config from ancestor",
     )
     assert(
@@ -2593,7 +2666,7 @@ type GoDev {
     )
 
     assert(
-      mod.skipTest == false,
+      mod.skipTest(ws) == false,
       "module without skip config reported skipped tests",
     )
     assert(
@@ -3588,7 +3661,7 @@ type GoDev {
   lists each package's tests in file and source order.
   """
   catalogueIndexCheck(ws: Workspace!): Void @check {
-    let tool = go(version: "1.26.1")
+    let tool = go(version: "1.26.1", test: ["**"])
     let root = "testdata/go-module-with-testdata"
     let packages = tool.module(ws, root).packages(ws)
     let indexed = packages.get(key: root).tests.keys

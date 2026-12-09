@@ -37,10 +37,12 @@ do not install it to get checks.
 
 ## Scoping
 
-`go` discovers **every** Go module in the workspace, so a repository with test
-fixtures or a vendored copy of some source will have those checked too. The
-linters discover every project — every directory holding their configuration
-file — which a fixture can have too. Say which roots you mean in `dagger.toml`:
+`go` discovers **every** Go module in the workspace, and builds and generates in
+each. It tests the modules `go test ./...` walks into: not those under a
+directory named `testdata` or `vendor`, or starting with `.` or `_`, below the
+directory you run `dagger` from. The linters discover every project — every
+directory holding their configuration file — which a fixture can have too. Say
+which roots you mean in `dagger.toml`:
 
 ```toml
 [modules.golangci-lint.settings]
@@ -53,6 +55,14 @@ mean all of them; `["!**"]` means none. Other glob shapes are not interpreted.
 `go` spells its two as `test` and `generate` rather than `lint`. Its `build`
 setting uses the same rules, but selects main packages, by their directory
 within each module or by their workspace path.
+
+`test` also takes `./...`, its default: the modules `go test ./...` walks into.
+Only the path elements below the directory you run `dagger` from count, as for
+`go test ./...`: run from `testdata/x` or `.github/tool`, that module is
+tested. A name selects its path whatever it is called, so `["./...",
+".github/tool"]` adds one hidden module, and `["**"]` tests every module. A list
+of only exclusions starts from `./...`: `["!docs"]` is the default without
+`docs`.
 
 ## The modules
 

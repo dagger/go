@@ -42,9 +42,10 @@ type Go {
     """
     includeExtraFiles: [String!]! = [],
     """
-    Module roots to test, e.g. ["**", "!docs"]. "!" excludes.
+    Module roots to test, e.g. ["./...", "!docs"]. "./..." is the modules go
+    test ./... walks into, "**" every module, and "!" excludes.
     """
-    test: [String!]! = ["**"],
+    test: [String!]! = ["./..."],
     """
     Directories to run go generate in, as workspace-root globs. "!" excludes.
     """
@@ -125,9 +126,10 @@ type Go {
   includeExtraFiles: [String!]! = []
 
   """
-  Module roots to test. "!" excludes.
+  Module roots to test. "./..." is the modules go test ./... walks into,
+  "**" every module, and "!" excludes.
   """
-  test: [String!]! = ["**"]
+  test: [String!]! = ["./..."]
 
   """
   Directories to run go generate in. "!" excludes.
@@ -337,6 +339,47 @@ type Go {
       and excluding.any { p => pathMatches(at, p) } == false
   }
 
+  # Whether the test setting selects a module root: a pattern selects its path
+  # and everything under it, "**" and "*" every module, and "./..." the modules
+  # go test ./... walks into. "!" excludes. With no selecting pattern the list
+  # starts from "./...", so that adding an exclusion never adds a module.
+  let testSelected(ws: Workspace!, root: String!): Boolean! {
+    let selecting = test.filter { p => p.hasPrefix("!") == false }
+    let excluding = test.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
+    (
+      (selecting.length == 0 and walkedInto(ws, root))
+        or selecting.any { p => testMatches(ws, root, p) }
+    )
+      and excluding.any { p => testMatches(ws, root, p) } == false
+  }
+
+  let testMatches(ws: Workspace!, root: String!, pattern: String!): Boolean! {
+    if (pattern == "./...") { walkedInto(ws, root) } else { pathMatches(root, pattern) }
+  }
+
+  # Whether go test ./..., run from the directory dagger runs from, walks into
+  # the module at a workspace path. go leaves out what lies under a directory
+  # named testdata or vendor, or starting with "." or "_", and looks only at
+  # the path elements below the directory it runs from: from inside one of
+  # those directories, or in a module there, it tests it. A module at or above
+  # the working directory has no element below it, and is walked into. One
+  # beside it, which only naming it reaches, is judged from the workspace root.
+  let walkedInto(ws: Workspace!, root: String!): Boolean! {
+    let cwd = ws.cwd.trimPrefix("/").trimSuffix("/")
+    let below = if (cwd == "" or cwd == ".") {
+      root
+    } else if (root.hasPrefix(cwd + "/")) {
+      root.trimPrefix(cwd + "/")
+    } else if (root == cwd or root == "." or cwd.hasPrefix(root + "/")) {
+      "."
+    } else {
+      root
+    }
+    below == "." or below.split("/").any { element =>
+      element == "testdata" or element == "vendor" or element.hasPrefix(".") or element.hasPrefix("_")
+    } == false
+  }
+
   let pathMatches(at: String!, pattern: String!): Boolean! {
     let trimmed = pattern.trimPrefix("/").trimSuffix("/")
     if (trimmed == "**" or trimmed == "*") {
@@ -377,13 +420,13 @@ type Go {
   }
 
   # Whether the test or build setting admits a package line on its own: tests
-  # to run in a module the test setting selects, or a main package the build
-  # setting selects.
-  let testOrBuildSelected(fields: [String!]!): Boolean! {
+  # to run in a module the test setting selects (testing, which is the same for
+  # every line of a module), or a main package the build setting selects.
+  let testOrBuildSelected(fields: [String!]!, testing: Boolean!): Boolean! {
     let root = fields[1]!
     let dir = fields[2]!
     let kinds = fields[3]!
-    (hasKind(kinds, "t") and selectedBy(root, test)) or (
+    (hasKind(kinds, "t") and testing) or (
       hasKind(kinds, "m") and buildSelected(root, dir)
     )
   }
@@ -426,21 +469,22 @@ type Go {
   }
 
   # Workspace paths of the packages with something to do: tests to run in a
-  # module the test setting selects, a main package the build setting selects,
-  # or go:generate commands the generate setting selects.
-  let packageKeys(ws: Workspace!, moduleLines: [String!]!): [String!]! {
+  # module the test setting selects (testing, for the module whose lines these
+  # are), a main package the build setting selects, or go:generate commands the
+  # generate setting selects.
+  let packageKeys(ws: Workspace!, moduleLines: [String!]!, testing: Boolean!): [String!]! {
     let lines = packageLines(moduleLines)
     # Only a go:generate line the other settings leave out needs the generate
     # setting's selection.
     let generateKeys = generateSelected(
       ws,
       lines
-        .filter { fields => hasKind(fields[3]!, "g") and testOrBuildSelected(fields) == false }
+        .filter { fields => hasKind(fields[3]!, "g") and testOrBuildSelected(fields, testing) == false }
         .map { fields => pathIn(fields[1]!, fields[2]!) },
     )
     lines
       .filter { fields =>
-        testOrBuildSelected(fields) or generateKeys.contains(pathIn(
+        testOrBuildSelected(fields, testing) or generateKeys.contains(pathIn(
           fields[1]!,
           fields[2]!,
         ))
@@ -470,7 +514,7 @@ type Go {
     } else {
       roots.filter { root =>
         let mod = goModule(ws, root)
-        (includeSkipTest or mod.skipTest == false)
+        (includeSkipTest or mod.skipTest(ws) == false)
           and (includeSkipGenerate or mod.skipGenerate(ws) == false)
       }
     }
@@ -591,7 +635,6 @@ type Go {
       warnings: warnings,
       baseImage: base,
       includeExtraFiles: includeExtraFiles,
-      testPatterns: test,
       generatePatterns: generate,
       buildPatterns: build,
       buildFlags: buildFlags,
@@ -1012,11 +1055,14 @@ type GoModule {
   Packages owned by this module. Nested Go modules have their own collection.
   """
   packages(ws: Workspace!): GoPackages! {
-    let catalogue = tool.moduleCatalogue(tool.discoveryScan(ws), path, skipTest == false)
+    # Whether the test setting selects this module: its keys and its test names
+    # both follow it.
+    let testing = skipTest(ws) == false
+    let catalogue = tool.moduleCatalogue(tool.discoveryScan(ws), path, testing)
     # In byte order already: discovery lists a module's packages by workspace path.
-    let paths = tool.packageKeys(ws, catalogue.lines)
+    let paths = tool.packageKeys(ws, catalogue.lines, testing)
     let empty: [String!]! = []
-    let records = if (skipTest) {
+    let records = if (testing == false) {
       # Build and generate can still offer packages in a module whose tests
       # are skipped; none of their test names need to be fetched.
       paths.map { pkg => {{directory: pkg, tests: empty}} }
@@ -1075,11 +1121,6 @@ type GoModule {
   includeExtraFiles: [String!]!
 
   """
-  Gitignore-style globs selecting which module roots to test.
-  """
-  let testPatterns: [String!]!
-
-  """
   Workspace-root-relative globs selecting directories to run go generate in.
   """
   let generatePatterns: [String!]!
@@ -1127,8 +1168,8 @@ type GoModule {
   """
   Whether tests are skipped for this module.
   """
-  skipTest: Boolean! {
-    rootSelected(normalized(path), testPatterns) == false
+  skipTest(ws: Workspace!): Boolean! {
+    tool.testSelected(ws, normalized(path)) == false
   }
 
   """
@@ -1381,7 +1422,7 @@ type GoModule {
   this module is configured to skip tests.
   """
   let testFailure(ws: Workspace!): String {
-    if (skipTest) {
+    if (skipTest(ws)) {
       null
     } else {
       { testExec(ws).sync; null } rescue {
