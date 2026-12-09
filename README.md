@@ -110,7 +110,11 @@ select checks in other modules. Build and module-level helpers still receive Wor
 otelgotest is installed into it unless it already has one. It supplies its own
 toolchain, so `version` is ignored alongside it and recorded in `warnings`.
 A `base` whose user is not root works: the build's own steps run as root, and
-each package's tests run as the base's user.
+each package's tests run as the base's user. With no `base`, tests run as an
+ordinary user, as on a laptop or a GitHub runner: `runner`, uid and gid 1001,
+with `HOME=/home/runner` and the source it runs in copied owned by that user,
+so that a test can write beside its files. The builds still run as root, and a
+custom `base` keeps the user it is set to, root included.
 
 `goflags` is passed as-is, e.g. `-tags=extended,withdeploy`. Flags that take a
 value must use the `-flag=value` form, as Go requires inside `GOFLAGS`.

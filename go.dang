@@ -1703,15 +1703,26 @@ type GoModule {
   }
 
   # The container the tests run in: this module's Go container, with no Go
-  # cache volume, since nothing in it compiles the module.
+  # cache volume, since nothing in it compiles the module. The default image
+  # runs the tests as an ordinary user, as on a laptop or a GitHub runner,
+  # where "runner" is uid 1001; a custom base keeps the user it is set to.
+  # Only this container has it: the builds run as root, whatever the user.
   #
   # withGoCaches set GOCACHE to the root user's directory for the volume this
-  # container drops. A test that runs go as another user then fails making it
-  # ("mkdir /root/.cache: permission denied"), so that user gets back what the
-  # base had, or nothing, which leaves go its own $HOME/.cache/go-build as on a
-  # laptop. A root user keeps GOCACHE as it was.
+  # container drops. A test that runs go as a user other than root then fails
+  # making it ("mkdir /root/.cache: permission denied"), so that user gets back
+  # what the base had, or nothing, which leaves go its own $HOME/.cache/go-build
+  # as on a laptop. A root user keeps GOCACHE as it was.
   let testBase(version: String!): Container! {
-    let ctr = baseFor(version).withoutMount("/go/pkg/mod").withoutMount("/root/.cache/go-build")
+    let dropped = baseFor(version).withoutMount("/go/pkg/mod").withoutMount("/root/.cache/go-build")
+    let ctr = if (baseImage == null) {
+      dropped
+        .withExec(["sh", "-c", "addgroup -g 1001 runner && adduser -D -u 1001 -G runner -h /home/runner runner"])
+        .withUser("runner")
+        .withEnvVariable("HOME", "/home/runner")
+    } else {
+      dropped
+    }
     if (rootUser(ctr.user)) {
       ctr
     } else {
@@ -1727,6 +1738,12 @@ type GoModule {
     name == "" or name == "root" or name == "0"
   }
 
+  # Who owns the source in the test container: the user the default image runs
+  # the tests as, so that a test writing beside its files, or running a tool
+  # that does, can, as in a checkout on a laptop or a runner. A custom base's
+  # files are the base's user's own business, so they stay as they are.
+  let testOwner: String { if (baseImage == null) { "runner" } else { null } }
+
   """
   Test container with this module's sources, testdata, and otelgotest in
   place, before any test command runs.
@@ -1734,15 +1751,15 @@ type GoModule {
   let testEnvFrom(inputs: GoTestInputs!): Container! {
     gomod
       .withTool(testBase(inputs.version), "otelgotest", testRunner)
-      .withDirectory(".", inputs.source)
-      .withDirectory(".", inputs.testData)
+      .withDirectory(".", inputs.source, owner: testOwner)
+      .withDirectory(".", inputs.testData, owner: testOwner)
       # A test that serves a Dagger module needs that module's config, which is
       # not a Go file and so is not in the source mount. Without it the serve
       # fails with "does not contain a dagger config file" even though the
       # module's Go code is right there.
-      .withDirectory(".", inputs.configs)
+      .withDirectory(".", inputs.configs, owner: testOwner)
       # Nested Dagger clients find the workspace boundary by walking up to .git.
-      .withNewFile(".git/HEAD", "ref: refs/heads/main\n")
+      .withNewFile(".git/HEAD", "ref: refs/heads/main\n", owner: testOwner)
       # With its own session rather than the one running the tests, a module
       # address resolves against the user's workspace instead of against this
       # module. A client provisions through a CLI there; the engine mounts a

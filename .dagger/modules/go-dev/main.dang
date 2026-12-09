@@ -1469,6 +1469,32 @@ type GoDev {
     null
   }
 
+  # A module whose tests assert who runs them, that they can write beside
+  # themselves and in their home, that a read-only file refuses them and that
+  # they can run go, for a test user whose uid and gid are want.
+  let userWorkspace(want: String!): Workspace! {
+    directory
+      .withNewFile("go.mod", "module example.com/user\n\ngo 1.27.3\n")
+      .withNewFile("user_test.go", "package user\n\nimport (\n\t\"os\"\n\t\"os/exec\"\n\t\"path/filepath\"\n\t\"strings\"\n\t\"testing\"\n)\n\nconst want = WANT\n\nfunc TestUser(t *testing.T) {\n\tif os.Getuid() != want || os.Getgid() != want {\n\t\tt.Fatalf(\"running as uid %d gid %d, want %d\", os.Getuid(), os.Getgid(), want)\n\t}\n}\n\nfunc TestHome(t *testing.T) {\n\thome, err := os.UserHomeDir()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif want != 0 && home != \"/home/runner\" {\n\t\tt.Fatalf(\"home is %q\", home)\n\t}\n\tif err := os.WriteFile(filepath.Join(home, \"probe\"), nil, 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n\nfunc TestWritesBesideItself(t *testing.T) {\n\tif err := os.WriteFile(\"written.txt\", []byte(\"x\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n\nfunc TestReadOnlyFile(t *testing.T) {\n\tpath := filepath.Join(t.TempDir(), \"ro\")\n\tif err := os.WriteFile(path, nil, 0o444); err != nil {\n\t\tt.Fatal(err)\n\t}\n\terr := os.WriteFile(path, []byte(\"x\"), 0o644)\n\tif want == 0 && err != nil {\n\t\tt.Fatalf(\"root could not write a read-only file: %v\", err)\n\t}\n\tif want != 0 && err == nil {\n\t\tt.Fatal(\"a read-only file was written\")\n\t}\n}\n\nfunc TestRunsGo(t *testing.T) {\n\tdir := t.TempDir()\n\tif err := os.WriteFile(filepath.Join(dir, \"go.mod\"), []byte(\"module example.com/x\\n\\ngo 1.27\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.WriteFile(filepath.Join(dir, \"main.go\"), []byte(\"package main\\n\\nfunc main() {}\\n\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tbuild := exec.Command(\"go\", \"build\", \"-o\", filepath.Join(dir, \"x\"), \".\")\n\tbuild.Dir = dir\n\tbuild.Env = append(os.Environ(), \"GOFLAGS=\", \"GOWORK=off\")\n\tif out, err := build.CombinedOutput(); err != nil {\n\t\tt.Fatalf(\"go build: %v\\n%s\", err, out)\n\t}\n}\n\nfunc TestModCacheWritable(t *testing.T) {\n\tout, err := exec.Command(\"go\", \"env\", \"GOMODCACHE\").Output()\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tdir := strings.TrimSpace(string(out))\n\tif err := os.MkdirAll(dir, 0o755); err != nil {\n\t\tt.Fatal(err)\n\t}\n\tprobe, err := os.MkdirTemp(dir, \"probe\")\n\tif err != nil {\n\t\tt.Fatal(err)\n\t}\n\tif err := os.Remove(probe); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n".replaceMatches("WANT", with: want))
+      .withNewFile("sub/sub_test.go", "package sub\n\nimport (\n\t\"os\"\n\t\"testing\"\n)\n\nfunc TestWritesBesideItselfInSub(t *testing.T) {\n\tif err := os.WriteFile(\"written.txt\", []byte(\"x\"), 0o644); err != nil {\n\t\tt.Fatal(err)\n\t}\n}\n")
+      .asWorkspace
+  }
+
+  """
+  The default image runs tests as an ordinary user, "runner" with uid and gid
+  1001, with a home of its own, a go cache it can write and a source it can
+  write beside, as on a GitHub runner; a custom base keeps the user it is set
+  to, root included.
+  """
+  unprivilegedTestsCheck: Void @check {
+    let ordinary = userWorkspace("1001")
+    go(version: "1.27.3").module(ordinary, ".", findUp: false).test(ordinary)
+    go(version: "1.27.3").modules(ordinary).get(key: ".").packages(ordinary).get(key: "sub").tests.test(ordinary)
+    let root = userWorkspace("0")
+    go(base: base).module(root, ".", findUp: false).test(root)
+    null
+  }
+
   # Whether the Go container of the module at the workspace root, with the
   # build flags applying, has a C compiler on its path.
   let hasCompiler(tool: Go!, ws: Workspace!): Boolean! {
