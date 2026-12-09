@@ -1469,6 +1469,93 @@ type GoDev {
     null
   }
 
+  # Whether the Go container of the module at the workspace root, with the
+  # build flags applying, has a C compiler on its path.
+  let hasCompiler(tool: Go!, ws: Workspace!): Boolean! {
+    tool.module(ws, ".", findUp: false).base(ws).withExec(["sh", "-c", "command -v gcc"], expect: ANY).exitCode == 0
+  }
+
+  """
+  -race on the default image adds the C compiler it needs, and nothing else
+  does: GOFLAGS' -race gives every container one and buildFlags' gives the
+  builds one, the last -race decides, and a custom base is left as it is.
+  With it a test with a data race fails, a package using cgo is tested,
+  discovery lists a file constrained to cgo as go test -race does, and a
+  binary reports it was built with -race.
+  """
+  raceCompilerCheck: Void @check {
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/race\n\ngo 1.27.3\n")
+      .withNewFile("racy/racy_test.go", "package racy\n\nimport (\n\t\"sync\"\n\t\"testing\"\n)\n\nfunc TestRacy(t *testing.T) {\n\tvar x int\n\tvar wg sync.WaitGroup\n\tfor i := 0; i < 2; i++ {\n\t\twg.Add(1)\n\t\tgo func() {\n\t\t\tdefer wg.Done()\n\t\t\tfor j := 0; j < 1000; j++ {\n\t\t\t\tx++\n\t\t\t}\n\t\t}()\n\t}\n\twg.Wait()\n\tt.Log(x)\n}\n")
+      .withNewFile("c/c.go", "package c\n\n/*\nint one(void) { return 1; }\n*/\nimport \"C\"\n\nfunc One() int { return int(C.one()) }\n")
+      .withNewFile("c/c_test.go", "package c\n\nimport \"testing\"\n\nfunc TestOne(t *testing.T) {\n\tif One() != 1 {\n\t\tt.Fatal(One())\n\t}\n}\n")
+      .withNewFile("c/cgo_test.go", "//go:build cgo\n\npackage c\n\nimport \"testing\"\n\nfunc TestCgoTag(t *testing.T) {}\n")
+      .withNewFile("who/main.go", "package main\n\nimport (\n\t\"fmt\"\n\t\"runtime/debug\"\n)\n\nfunc main() {\n\tinfo, _ := debug.ReadBuildInfo()\n\tfor _, s := range info.Settings {\n\t\tif s.Key == \"-race\" {\n\t\t\tfmt.Println(\"race\", s.Value)\n\t\t}\n\t}\n}\n")
+      .asWorkspace
+
+    let raced = go(version: "1.27.3", goflags: "-race")
+    let packages = raced.modules(ws).get(key: ".").packages(ws)
+    let found = packages.get(key: "c").tests.keys
+    assert(
+      containsPath(found, "TestOne") and containsPath(found, "TestCgoTag"),
+      "discovery with -race did not list the cgo package's tests: " + found.join(", "),
+    )
+    packages.get(key: "c").tests.test(ws)
+    # The racy test passes without -race, and with it fails reporting the data
+    # race: the diagnostic is in the failure of the test's own run.
+    let plain = go(version: "1.27.3").modules(ws).get(key: ".").packages(ws)
+    plain.get(key: "racy").tests.test(ws)
+    let failed = {
+      run(
+        packages.get(key: "racy").tests.get(key: "TestRacy").test(
+          selection: raced.modules(ws).get(key: ".").packages(ws).subset(keys: ["racy"]),
+        ),
+      )
+      "no failure"
+    } rescue {
+      err: Error => err.message
+    }
+    assert(failed.contains("WARNING: DATA RACE"), "the race detector did not report the race: " + failed)
+
+    let built = go(version: "1.27.3", buildFlags: ["-race"]).modules(ws).get(key: ".").packages(ws).get(key: "who").binary(ws)
+    let said = raced.module(ws, ".", findUp: false).base(ws).withFile("/usr/local/bin/who", built).withExec(["who"]).stdout
+    assert(said == "race true\n", "the binary built with -race printed: " + said)
+
+    assert(hasCompiler(go(version: "1.27.3"), ws) == false, "the default image has a compiler without -race")
+    assert(hasCompiler(raced, ws), "GOFLAGS' -race did not add a compiler")
+    assert(hasCompiler(go(version: "1.27.3", goflags: "-race=false"), ws) == false, "-race=false added a compiler")
+    assert(hasCompiler(go(version: "1.27.3", goflags: "-race -race=false"), ws) == false, "a later -race=false did not decide")
+    assert(hasCompiler(go(version: "1.27.3", buildFlags: ["-race"]), ws), "buildFlags' -race did not add a compiler to builds")
+    assert(hasCompiler(go(version: "1.27.3", buildFlags: ["-race", "-race=false"]), ws) == false, "a later -race=false in buildFlags did not decide")
+    assert(
+      hasCompiler(go(version: "1.27.3", goflags: "-race", buildFlags: ["-race=false"]), ws) == false,
+      "buildFlags' -race=false did not turn off GOFLAGS' -race for builds",
+    )
+    # Another flag's value is not a flag, in GOFLAGS' quotes or in the next argument.
+    assert(
+      hasCompiler(go(version: "1.27.3", goflags: "-race \"-ldflags=-X 'main.label=before -race=false after'\""), ws),
+      "a -race=false inside a quoted ldflags turned off -race",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-race", "-ldflags", "-race=false"]), ws),
+      "a -race=false that is -ldflags' value turned off -race",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-ldflags=-X main.label=-race"]), ws) == false,
+      "a -race inside an ldflags value turned -race on",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-ldflags", "-race"]), ws) == false,
+      "a -race that is -ldflags' value turned -race on",
+    )
+    assert(
+      hasCompiler(go(version: "1.27.3", buildFlags: ["-buildvcs", "-race"]), ws),
+      "a bare -buildvcs took -race as its value",
+    )
+    assert(hasCompiler(go(base: base, goflags: "-race"), ws) == false, "a custom base was given a compiler")
+    null
+  }
+
   """
   A cgo main package builds with -cover as plain go build -cover builds it,
   byte for byte but for its build IDs, and runs: go hands the cgo tool the
@@ -3622,6 +3709,12 @@ type GoDev {
     assert(
       raced.get(key: "c").tests.keys == ["TestBuilt", "TestCgo", "TestNewerGo", "TestRace"],
       "discovery did not follow -race's build tag",
+    )
+    # On the default image -race brings the compiler, and with it cgo.
+    let racedDefault = go(version: "1.26.1", goflags: "-race").module(fixture, "c").packages(fixture)
+    assert(
+      racedDefault.get(key: "c").tests.keys == ["TestBuilt", "TestCgo", "TestNewerGo", "TestRace"],
+      "discovery on the default image did not follow -race's build tag and cgo",
     )
     # With no Go release or cgo named, GOFLAGS comes from the base's
     # environment, and the base's go, which isn't on this base's PATH, never

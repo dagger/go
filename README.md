@@ -115,6 +115,12 @@ each package's tests run as the base's user.
 `goflags` is passed as-is, e.g. `-tags=extended,withdeploy`. Flags that take a
 value must use the `-flag=value` form, as Go requires inside `GOFLAGS`.
 
+The default image has no C compiler, and `-race` needs cgo. When `goflags` asks
+for `-race`, the default image's containers get one (Alpine's `build-base`); so
+do the builds when `buildFlags` does, which `go test` does not read. The last
+`-race`, `--race` or `-race=<bool>` decides, as for Go. Nothing else changes,
+and a custom `base` brings the compiler it needs.
+
 `mountPath` defaults to `/src`, whatever the workspace is called, so the same
 source builds once whichever directory or repository name it comes from. Set it
 when tests expect the repository name in their working directory, e.g.
@@ -195,9 +201,10 @@ Test names come from searching the package's `_test.go` files for
 `func ExampleXxx()`, so listing them runs no tests: only the shared source
 scan and, with a custom `base`, one `go env` in it. A file counts when Go's
 build rules accept it for the engine's platform with the build tags of
-`goflags` (and `-race`'s), the Go version and no cgo, the settings the default
-containers run tests with. With a custom `base`, they are the toolchain, cgo
-and `GOFLAGS` its own `go env` reports, read once; a base that lets Go switch
+`goflags` (and `-race`'s), the Go version and no cgo unless `-race` adds a
+compiler, the settings the default containers run tests with. With a custom
+`base`, they are the toolchain, cgo and `GOFLAGS` its own `go env` reports,
+read once; a base that lets Go switch
 to a newer toolchain for a module can still run tests constrained to that newer
 release unlisted. An example counts only with an output comment, as `go test`
 runs no other.

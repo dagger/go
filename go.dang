@@ -190,7 +190,8 @@ type Go {
 
   # The scan, discovering the tests go test builds as the test containers are
   # configured. With no settings to pass, it is the one scan every module and
-  # tool shares. The default containers have no C compiler, so no cgo.
+  # tool shares. The default containers have no C compiler, so no cgo, unless
+  # GOFLAGS ask for -race, which adds one.
   #
   # A custom base brings its own GOFLAGS, cgo and toolchain. Its environment
   # gives the first two without building it. Only its go knows its toolchain
@@ -200,7 +201,7 @@ type Go {
   # constraints name a Go release or cgo.
   let discoveryScan(ws: Workspace!): Directory! {
     if (base == null) {
-      lib.scan(ws, test: true, goflags: goflags ?? "", goVersion: version ?? "")
+      lib.scan(ws, test: true, goflags: goflags ?? "", goVersion: version ?? "", cgo: racing(false))
     } else {
       let cgoEnv = base!.envVariable("CGO_ENABLED")
       let fromEnv = lib.scan(
@@ -337,6 +338,67 @@ type Go {
     let excluding = patterns.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
     (selecting.length == 0 or selecting.any { p => pathMatches(at, p) })
       and excluding.any { p => pathMatches(at, p) } == false
+  }
+
+  # GOFLAGS' fields as go splits them (cmd/internal/quoted): at white space,
+  # except that a field that starts with a quote runs to the same quote, so
+  # that white space and flags inside it are its own. Nothing is unescaped.
+  let goflagsFields(goflags: String!): [String!]! {
+    let rest = goflags.replaceMatches(`^\s+`, with: "")
+    let none: [String!]! = []
+    if (rest == "") {
+      none
+    } else {
+      let first = rest.replaceMatches(`^("[^"]*"|'[^']*'|\S+)(?s:.*)$`, with: "$1")
+      let after = rest.replaceMatches(`^("[^"]*"|'[^']*'|\S+)`, with: "")
+      [first.replaceMatches(`^"([^"]*)"$`, with: "$1").replaceMatches(`^'([^']*)'$`, with: "$1")]
+        + goflagsFields(after)
+    }
+  }
+
+  # go build's flags that take their value in the next argument, which is not
+  # a flag of its own.
+  let valueFlags: [String!]! = [
+    "C", "asmflags", "buildmode", "compiler", "covermode", "coverpkg", "gccgoflags", "gcflags",
+    "installsuffix", "ldflags", "mod", "modfile", "o", "overlay", "p", "pgo", "pkgdir", "tags",
+    "toolexec",
+  ]
+
+  # Whether go builds with -race for flags: the last of -race, --race and
+  # -race=<bool> decides, as go reads them, leaving out the value of a flag
+  # that takes one in the next argument.
+  let raceOn(flags: [String!]!): Boolean! {
+    let last = flags.reduce("off") { state, f =>
+      let on = state.hasSuffix("on")
+      if (state.hasPrefix("skip")) {
+        if (on) { "on" } else { "off" }
+      } else if (f.hasPrefix("-")) {
+        let parts = f.trimPrefix("-").trimPrefix("-").split("=")
+        if (parts[0] == "race") {
+          if (parts.length == 1 or ["1", "t", "T", "TRUE", "true", "True"].contains(parts.dropFirst(1).join("="))) {
+            "on"
+          } else {
+            "off"
+          }
+        } else if (parts.length == 1 and valueFlags.contains(parts[0]!)) {
+          if (on) { "skip-on" } else { "skip-off" }
+        } else {
+          state
+        }
+      } else {
+        state
+      }
+    }
+    last.hasSuffix("on")
+  }
+
+  # Whether the default image's containers need a C compiler: -race needs
+  # cgo. GOFLAGS ask for it in every container; the build flags come after
+  # GOFLAGS, and are go build's only, so only a build (build set) reads them.
+  # A custom base brings what it needs.
+  let racing(build: Boolean!): Boolean! {
+    let flags = goflagsFields(goflags ?? "")
+    base == null and raceOn(if (build) { flags + buildFlags } else { flags })
   }
 
   # Whether the test setting selects a module root: a pattern selects its path
@@ -1306,13 +1368,15 @@ type GoModule {
   Go container for this module, before source is added.
   """
   base(ws: Workspace!): Container! {
-    baseFor(if (baseImage == null) { toolchainVersion(ws) } else { "" })
+    baseFor(if (baseImage == null) { toolchainVersion(ws) } else { "" }, build: true)
   }
 
-  let baseFor(version: String!): Container! {
+  # build is whether go build's flags apply: they can ask for -race, which
+  # adds a C compiler to the default image.
+  let baseFor(version: String!, build: Boolean! = false): Container! {
     prepareBase(
       if (baseImage == null) {
-        gomod.goContainer(version)
+        gomod.goContainer(version, cgo: tool.racing(build))
       } else {
         gomod.withGoCaches(baseImage.withoutEntrypoint)
       },
@@ -1330,6 +1394,25 @@ type GoModule {
   let prepareBase(cached: Container!): Container! {
     let ctr = gomod.withWarnings(cached, warnings).withWorkdir(mountPath)
     if (goflags == null) { ctr } else { ctr.withEnvVariable("GOFLAGS", goflags) }
+  }
+
+  # What a per-package build's execs start from: the toolchain image of the
+  # version, or the custom base it was made from. -race on the default image
+  # needs a C compiler, which only a container has: Gomod.goContainer with
+  # cgo, without the Go caches' volumes, which gobuild drops from its base
+  # anyway. build is whether go build's flags apply, as for baseFor.
+  let compileImage(version: String!, build: Boolean!): String! {
+    if (baseImage == null and tool.racing(build) == false) { gomod.goImage(version) } else { "" }
+  }
+
+  let compileFrom(version: String!, build: Boolean!): Container {
+    if (baseImage != null) {
+      baseImage.withoutEntrypoint
+    } else if (tool.racing(build)) {
+      gomod.goContainer(version, cgo: true).withoutMount("/go/pkg/mod").withoutMount("/root/.cache/go-build")
+    } else {
+      null
+    }
   }
 
   # A workspace path inside this module, made module-relative.
@@ -1678,8 +1761,8 @@ type GoModule {
     # an edit of any other file leaves the build cached.
     let read = builder.scope(
       base: testBuildBase(inputs),
-      image: if (baseImage == null) { gomod.goImage(inputs.version) } else { "" },
-      from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+      image: compileImage(inputs.version, false),
+      from: compileFrom(inputs.version, false),
       source: inputs.source,
       headers: inputs.headers,
       mountPath: mountPath,
@@ -1690,8 +1773,8 @@ type GoModule {
     )
     builder.testBinaries(
       base: testBuildBase(inputs),
-      image: if (baseImage == null) { gomod.goImage(inputs.version) } else { "" },
-      from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+      image: compileImage(inputs.version, false),
+      from: compileFrom(inputs.version, false),
       source: read.source,
       headers: read.headers,
       mountPath: mountPath,
@@ -1731,15 +1814,7 @@ type GoModule {
 
   # Whether the test containers' GOFLAGS pick the gccgo compiler.
   let testGccgo(inputs: GoTestInputs!): Boolean! {
-    gccgo(goflagsFields(testBuildBase(inputs).envVariable("GOFLAGS") ?? ""))
-  }
-
-  # GOFLAGS' flags: go splits it at white space, and a flag in quotes is
-  # that flag. A value with white space inside quotes is not split right.
-  let goflagsFields(goflags: String!): [String!]! {
-    goflags.replaceMatches(`\s+`, with: " ").split(" ").filter { f => f != "" }.map { f =>
-      f.replaceMatches(`^'(.*)'$`, with: "$1").replaceMatches(`^"(.*)"$`, with: "$1")
-    }
+    gccgo(tool.goflagsFields(testBuildBase(inputs).envVariable("GOFLAGS") ?? ""))
   }
 
   let testBuildBase(inputs: GoTestInputs!): Container! {
@@ -1815,7 +1890,7 @@ type GoModule {
       "outputdir", "parallel", "run", "short", "shuffle", "skip", "timeout", "trace", "v",
     ]
     let moduleDir = mountPath.trimSuffix("/") + (if (path == ".") { "" } else { "/" + path })
-    let flags = goflagsFields(goflags).filter { f => f.hasPrefix("-") }.map { f =>
+    let flags = tool.goflagsFields(goflags).filter { f => f.hasPrefix("-") }.map { f =>
       let parts = f.trimPrefix("-").trimPrefix("-").split("=")
       let name = parts[0]!.trimPrefix("test.")
       let given = if (parts.length > 1) { parts.dropFirst(1).join("=") } else { "true" }
@@ -2193,8 +2268,8 @@ type GoModule {
   let scoped(ws: Workspace!, ctr: Container!, pkgs: [String!]!, test: Boolean!, dependencies: Boolean! = false, manifest: Boolean! = false): GobuildScoped! {
     builder.scope(
       base: ctr,
-      image: if (baseImage == null) { gomod.goImage(toolchainVersion(ws)) } else { "" },
-      from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+      image: compileImage(toolchainVersion(ws), true),
+      from: compileFrom(toolchainVersion(ws), true),
       source: source(ws, test: test),
       headers: headers(ws, manifest: manifest),
       mountPath: mountPath,
@@ -2220,8 +2295,8 @@ type GoModule {
       # The toolchain image the base starts from, or the custom base it was
       # made from, so package execs can run in it without the base's
       # project-specific setup.
-      image: if (baseImage == null) { gomod.goImage(toolchainVersion(ws)) } else { "" },
-      from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+      image: compileImage(toolchainVersion(ws), true),
+      from: compileFrom(toolchainVersion(ws), true),
       source: read.source,
       headers: read.headers,
       mountPath: mountPath,
@@ -2349,8 +2424,8 @@ type GoModule {
     let read = scoped(ws, ctr, if (set.length > 1) { set } else { [packageArg(rel)] }, true)
     builder.testBinary(
       base: ctr,
-      image: if (baseImage == null) { gomod.goImage(toolchainVersion(ws)) } else { "" },
-      from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+      image: compileImage(toolchainVersion(ws), true),
+      from: compileFrom(toolchainVersion(ws), true),
       source: read.source,
       headers: read.headers,
       mountPath: mountPath,
@@ -2381,8 +2456,8 @@ type GoModule {
       let read = scoped(ws, ctr, rels.map { rel => packageArg(rel) }, true)
       builder.testBinaries(
         base: ctr,
-        image: if (baseImage == null) { gomod.goImage(toolchainVersion(ws)) } else { "" },
-        from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+        image: compileImage(toolchainVersion(ws), true),
+        from: compileFrom(toolchainVersion(ws), true),
         source: read.source,
         headers: read.headers,
         mountPath: mountPath,
@@ -2476,8 +2551,8 @@ type GoModule {
   let archivesOf(ws: Workspace!, ctr: Container!, source: Directory!, headers: File!, dependencies: Boolean!, packages: [String!]!, noTests: Boolean!): Directory! {
     builder.archives(
       base: ctr,
-      image: if (baseImage == null) { gomod.goImage(toolchainVersion(ws)) } else { "" },
-      from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+      image: compileImage(toolchainVersion(ws), true),
+      from: compileFrom(toolchainVersion(ws), true),
       source: source,
       headers: headers,
       writeManifest: gomod.writeManifest,
@@ -2530,8 +2605,8 @@ type GoModule {
     {
       let cache = builder.archiveBuilds(
         base: ctr,
-        image: if (baseImage == null) { gomod.goImage(toolchainVersion(ws)) } else { "" },
-        from: if (baseImage == null) { null } else { baseImage.withoutEntrypoint },
+        image: compileImage(toolchainVersion(ws), true),
+        from: compileFrom(toolchainVersion(ws), true),
         source: source(ws, test: noTests == false),
         headers: headers(ws, manifest: true),
         writeManifest: gomod.writeManifest,
