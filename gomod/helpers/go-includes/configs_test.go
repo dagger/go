@@ -37,7 +37,7 @@ func TestConfigPatternsNameTheConfigsAboveSourceFiles(t *testing.T) {
 app/dagger-module.toml
 app/serve/dagger.json
 dagger.json
-lib\[1]/dagger.json
+lib\[1\]/dagger.json
 `
 	if string(data) != want {
 		t.Errorf("patterns:\n%s\nwant:\n%s", data, want)

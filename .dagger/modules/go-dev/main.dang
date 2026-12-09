@@ -1063,12 +1063,15 @@ type GoDev {
   The go command opens every Go file of a package it loads, test files
   included, so the plan holds what each link leads to, though no package the
   build reads is in that directory: lib's example test is a link to a file of
-  a module nothing imports, as etcd's client/v3 examples are. And each
-  package's own exec reads the files it compiles from a directory of its own,
-  where a link leads out of it to nothing unless the exec holds that too:
-  linked's Go file, and the test file of its package sub, are links to files of
-  a module it replaces, which is in its source, one of them with a name the
-  filter that selects it reads as a pattern. The modules replace each other by
+  a module nothing imports, as etcd's client/v3 examples are, and nothing lib
+  replaces: its own tests, run as a module's test and as a check runs one,
+  need the file in its source, which holds what its patterns match and the
+  files its links lead to, one of them with a name a pattern reads specially.
+  And each package's own exec reads the files it compiles from a directory of
+  its own, where a link leads out of it to nothing unless the exec holds that
+  too: linked's Go file, and the test file of its package sub, are links to
+  files of a module it replaces, which is in its source, one of them with a
+  name the filter that selects it reads as a pattern. The modules replace each other by
   directory, as etcd's do. The test file of sub also imports a module that
   nothing else in the build does, as etcd's client/v3 examples import a metrics
   module: it comes from a file proxy in the base, and imports a package of a
@@ -1093,9 +1096,10 @@ type GoDev {
       .withNewFile("app/cmd/only/main.go", "package main\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/linked\"\n)\n\nfunc main() { fmt.Println(linked.Extra) }\n")
       .withNewFile("lib/go.mod", "module example.com/lib\n\ngo 1.27\n")
       .withNewFile("lib/lib.go", "package lib\n\n// Answer is the answer.\nconst Answer = 42\n")
-      .withSymlink("../tests/examples/example_test.go", "lib/example_test.go")
+      .withNewFile("lib/lib_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestLib(t *testing.T) {\n\tif Answer != 42 {\n\t\tt.Fatal(Answer)\n\t}\n}\n")
+      .withSymlink("../tests/examples/example[1]_test.go", "lib/example_test.go")
       .withNewFile("tests/go.mod", "module example.com/tests\n\ngo 1.27\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n")
-      .withNewFile("tests/examples/example_test.go", "package lib_test\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc ExampleAnswer() {\n\tfmt.Println(lib.Answer)\n\t// Output: 42\n}\n")
+      .withNewFile("tests/examples/example[1]_test.go", "package lib_test\n\nimport (\n\t\"fmt\"\n\n\t\"example.com/lib\"\n)\n\nfunc ExampleAnswer() {\n\tfmt.Println(lib.Answer)\n\t// Output: 42\n}\n")
       .withNewFile("linked/go.mod", "module example.com/linked\n\ngo 1.27\n\nrequire (\n\texample.com/dep v1.0.0\n\texample.com/dep2 v1.0.0\n\texample.com/shared v0.0.0\n)\n\nreplace example.com/shared => ../shared\n")
       .withNewFile("linked/linked.go", "package linked\n\n// Name is the package's own.\nconst Name = \"linked\"\n")
       .withSymlink("../shared/_extra[1].go", "linked/extra.go")
@@ -1123,7 +1127,7 @@ type GoDev {
       .withDirectory("/src", source)
       .withWorkdir("/src")
       .withExec(["sh", "-c", "set -e; go build -o /tmp/app ./app && /tmp/app; go test -v ./app ./lib ./linked/..."])
-    assert(plain.stdout.contains("42 1\n") and plain.stdout.contains("--- PASS: ExampleAnswer") and plain.stdout.contains("--- PASS: TestSub") and plain.stdout.contains("--- PASS: ExampleName"), "plain go printed: " + plain.stdout)
+    assert(plain.stdout.contains("42 1\n") and plain.stdout.contains("--- PASS: TestLib") and plain.stdout.contains("--- PASS: ExampleAnswer") and plain.stdout.contains("--- PASS: TestSub") and plain.stdout.contains("--- PASS: ExampleName"), "plain go printed: " + plain.stdout)
     let ws = source.asWorkspace
     let tool = go(base: image)
     let built = tool.modules(ws).get(key: "app").packages(ws).get(key: "app").binary(ws)
@@ -1135,6 +1139,18 @@ type GoDev {
     let onlyOut = image.withFile("/usr/local/bin/only", only).withExec(["only"]).stdout
     assert(onlyOut == "1\n", "the binary of the package that imports only linked printed: " + onlyOut)
     tool.module(ws, "app", findUp: false).test(ws)
+    # lib's own tests, as a module's test runs them and as a check runs one:
+    # the package holds a link to a file of a module lib doesn't replace, so
+    # lib's source has to hold that file, or the go command fails to read the
+    # package's directory, whichever test it runs.
+    tool.module(ws, "lib", findUp: false).test(ws)
+    let libTests = tool.modules(ws).get(key: "lib").packages(ws).get(key: "lib").tests
+    assert(libTests.keys.contains("TestLib"), "lib's test wasn't discovered: " + libTests.keys.join(", "))
+    run(
+      libTests.get(key: "TestLib").test(
+        selection: tool.module(ws, "lib", findUp: false).packages(ws).subset(keys: ["lib"]),
+      ),
+    )
     # The package whose test file is a link: its own tests, the example in
     # the linked file included.
     tool.module(ws, "linked", findUp: false).test(ws)

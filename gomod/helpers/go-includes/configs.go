@@ -11,10 +11,6 @@ import (
 // configPatternsFile is what --configs writes.
 const configPatternsFile = "_configs_.inc"
 
-// literalPattern escapes what an include pattern would read as other than the
-// character itself.
-var literalPattern = strings.NewReplacer(`\`, `\\`, `*`, `\*`, `?`, `\?`, `[`, `\[`)
-
 // writeConfigPatterns writes to outputDir, an include pattern per line, the
 // files of the tree at configs that are in or above a directory holding a file
 // of the tree at root.
@@ -32,12 +28,7 @@ func writeConfigPatterns(root, configs, outputDir string) error {
 		if !held[path.Dir(file)] {
 			return
 		}
-		pattern := literalPattern.Replace(file)
-		// A leading "!" would take the file out rather than select it.
-		if strings.HasPrefix(pattern, "!") {
-			pattern = `\` + pattern
-		}
-		patterns.WriteString(pattern + "\n")
+		patterns.WriteString(literalPattern(file) + "\n")
 	}); err != nil {
 		return err
 	}
