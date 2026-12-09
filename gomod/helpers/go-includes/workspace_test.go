@@ -2,6 +2,7 @@ package main
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -167,5 +168,48 @@ func TestWorkFromTheRootModule(t *testing.T) {
 	})
 	if got, want := includesOf(t, root, "."), workPatterns([]string{".", "lib"}, "other/go.mod", "other/go.sum"); !reflect.DeepEqual(got, want) {
 		t.Errorf("the root's patterns:\n got: %q\nwant: %q", got, want)
+	}
+}
+
+// A used module's path is not where its directory is: plugins, which declares
+// example.com/lib/plugins, is a sibling of lib, so the package of lib that is
+// in lib/plugins/codec has an import path below plugins' path, and plugins
+// doesn't hold it. The go command takes the package from the module that does,
+// and so does the scan. An import path of a package that neither holds goes to
+// the longest module, as the go command reports it from there.
+func TestWorkImportsFollowWhereThePackageIs(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.work":                "go 1.25\n\nuse (\n\t./app\n\t./lib\n\t./plugins\n\t./tool\n\t./missing\n)\n",
+		"app/go.mod":             "module example.com/app\n\ngo 1.25\n",
+		"app/app.go":             "package app\n\nimport _ \"example.com/lib/plugins/codec\"\n",
+		"lib/go.mod":             "module example.com/lib\n\ngo 1.25\n",
+		"lib/lib.go":             "package lib\n",
+		"lib/plugins/codec/c.go": "package codec\n",
+		"plugins/go.mod":         "module example.com/lib/plugins\n\ngo 1.25\n",
+		"plugins/p.go":           "package plugins\n",
+		// tool imports the package that plugins holds.
+		"tool/go.mod": "module example.com/tool\n\ngo 1.25\n",
+		"tool/t.go":   "package tool\n\nimport _ \"example.com/lib/plugins\"\n",
+		// missing imports a package that neither holds.
+		"missing/go.mod": "module example.com/missing\n\ngo 1.25\n",
+		"missing/m.go":   "package missing\n\nimport _ \"example.com/lib/plugins/absent\"\n",
+	})
+	// The go.mod and go.sum of the used modules not reached follow the go.work in
+	// the order it uses them.
+	uses := []string{"app", "lib", "plugins", "tool", "missing"}
+	for module, reached := range map[string][]string{
+		"app":     {"app", "lib"},
+		"tool":    {"tool", "plugins"},
+		"missing": {"missing", "plugins"},
+	} {
+		files := []string{"go.work", "go.work.sum"}
+		for _, used := range uses {
+			if !slices.Contains(reached, used) {
+				files = append(files, used+"/go.mod", used+"/go.sum")
+			}
+		}
+		if got, want := includesOf(t, root, module), workPatterns(reached, files...); !reflect.DeepEqual(got, want) {
+			t.Errorf("%s's patterns:\n got: %q\nwant: %q", module, got, want)
+		}
 	}
 }

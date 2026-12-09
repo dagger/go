@@ -4,6 +4,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strings"
 
 	"golang.org/x/mod/modfile"
 )
@@ -102,8 +103,7 @@ func (index *localIndex) parseWork(dir, file string, data []byte) *goWork {
 }
 
 // workImports returns the roots of the modules the go.work uses, other than
-// module, that the Go files of module import a package of: the used module
-// whose path is the longest prefix of the import path, by whole path elements.
+// module, that the Go files of module import a package of (workModuleFor).
 func (index *localIndex) workImports(work *goWork, module string) []string {
 	key := work.dir + "\x00" + module
 	if roots, ok := index.workImported[key]; ok {
@@ -118,14 +118,9 @@ func (index *localIndex) workImports(work *goWork, module string) []string {
 			continue
 		}
 		for _, importPath := range f.imports {
-			for p := importPath; p != "." && p != "/"; p = path.Dir(p) {
-				if root, ok := work.byPath[p]; ok {
-					if root != module && !seen[root] {
-						seen[root] = true
-						roots = append(roots, root)
-					}
-					break
-				}
+			if root, ok := index.workModuleFor(work, importPath); ok && root != module && !seen[root] {
+				seen[root] = true
+				roots = append(roots, root)
 			}
 		}
 	}
@@ -134,6 +129,50 @@ func (index *localIndex) workImports(work *goWork, module string) []string {
 	}
 	index.workImported[key] = roots
 	return roots
+}
+
+// workModuleFor returns the root of the used module that holds the package an
+// import path names, as the go command finds it. The modules whose path is a
+// prefix of the import path, by whole path elements, are candidates, and each
+// maps the package to a directory below its root, which need not hold it: the
+// path of a module is not where its directory is, so a module whose path
+// starts with another's, in a directory of its own, doesn't hold the packages
+// below the other's directory of that name. The longest candidate whose
+// directory holds Go files is the module; with none that does, the longest,
+// whose go command reports the missing package.
+func (index *localIndex) workModuleFor(work *goWork, importPath string) (string, bool) {
+	first := ""
+	for p := importPath; p != "." && p != "/"; p = path.Dir(p) {
+		root, ok := work.byPath[p]
+		if !ok {
+			continue
+		}
+		if first == "" {
+			first = root
+		}
+		if index.packageDirs(root)[path.Join(root, strings.TrimPrefix(importPath, p))] {
+			return root, true
+		}
+	}
+	return first, first != ""
+}
+
+// packageDirs returns the directories of the module at moduleRoot that hold
+// Go files that Go itself would look at (packageFiles), read once. A nested
+// module's are its own.
+func (index *localIndex) packageDirs(moduleRoot string) map[string]bool {
+	if dirs, ok := index.pkgDirs[moduleRoot]; ok {
+		return dirs
+	}
+	dirs := map[string]bool{}
+	for _, file := range index.packageFiles(moduleRoot) {
+		dirs[path.Dir(file)] = true
+	}
+	if index.pkgDirs == nil {
+		index.pkgDirs = map[string]map[string]bool{}
+	}
+	index.pkgDirs[moduleRoot] = dirs
+	return dirs
 }
 
 // files returns the patterns of the files of the go.work that a module's source

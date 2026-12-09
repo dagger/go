@@ -305,6 +305,8 @@ type localIndex struct {
 	// go.work directory and module.
 	works        map[string]parsedWork
 	workImported map[string][]string
+	// pkgDirs holds the directories of each module that hold package files.
+	pkgDirs map[string]map[string]bool
 }
 
 type parsedDirectives struct {
