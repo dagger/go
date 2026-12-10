@@ -8,6 +8,7 @@ import (
 
 	"dagger.io/dagger/core"
 	"dagger/gobuild/internal/dagger"
+	self "dagger/gobuild/internal/dagger/clients/gobuild"
 )
 
 // Discovery is what the discovery call (Discover) found: the modules a
@@ -118,14 +119,14 @@ func goSum(entries []sumEntry) string {
 func (d *downloader) discoverOnce(ctx context.Context, toolImage, goenv string, tags []string, src sourceImports, pkgDirs []string) (*discovered, error) {
 	imports, plan, srcDirs := src.outside(pkgDirs...)
 	own := src.ownModules(d.sums)
-	opts := dagger.GobuildDiscoverOpts{Tags: tags}
+	opts := self.GobuildDiscoverOpts{Tags: tags}
 	if d.privatePatterns != "" {
 		opts.Private, opts.PrivatePatterns = d.private, d.privatePatterns
 	}
 	if len(d.replaces) > 0 {
 		opts.Replaces = replaceArgs(d.replaces)
 	}
-	call := dagger.Connect().Gobuild(toolImage, d.hdr, d.vcsImage).Discover(d.public, d.gomodcache, goSum(d.sums), goenv, imports, plan, own, opts)
+	call := self.Connect().Gobuild(toolImage, d.hdr, d.vcsImage).Discover(d.public, d.gomodcache, goSum(d.sums), goenv, imports, plan, own, opts)
 	followed, err := call.Followed(ctx)
 	if err != nil {
 		return nil, err

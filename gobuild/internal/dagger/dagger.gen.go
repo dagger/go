@@ -21,10 +21,14 @@ type ContainerWithMountedDirectoryOpts = core.ContainerWithMountedDirectoryOpts
 type ContainerWithMountedFileOpts = core.ContainerWithMountedFileOpts
 type Directory = core.Directory
 type DirectoryFilterOpts = core.DirectoryFilterOpts
+type DirectoryWithNewDirectoryOpts = core.DirectoryWithNewDirectoryOpts
+type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts
 type File = core.File
 type FileExtractOpts = core.FileExtractOpts
+type FileSyncOpts = core.FileSyncOpts
 type ID = core.ID
 type Node = core.Node
+type Platform = core.Platform
 
 // Client borrows a shared connection. Its API contains only the bound module.
 type Client struct{ *Query }
