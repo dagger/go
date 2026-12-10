@@ -430,8 +430,9 @@ type Gomod {
   }
 
   # The otel-go commit otelgotest is built from: one with its prebuilt mode,
-  # which runs a test binary as go test -json runs one. otel-go main after
-  # v1.47.0, whose tag predates the semconv v1.43.0 fix.
+  # which runs a test binary as go test -json runs one, and which logs output
+  # outside any test, such as TestMain's, on the package span. otel-go main
+  # after v1.47.0, whose tag predates the semconv v1.43.0 fix.
   let otelGoCommit: String! = "e79f0e10530fd3b464640e2fb2036ca19d9c4382"
 
   # A tool a test container runs: the main package pkg of source, a Go
