@@ -3872,7 +3872,7 @@ type GoDev {
       failed: 1,
       # The report shows the failing check and test diagnostics, but may hide
       # the check's internal error when it has failing test spans.
-      messages: ["go-package=reporting/hidden&go-test=TestVisible", "undiscovered failure"],
+      messages: ["go-test=TestVisible", "undiscovered failure"],
     )
   }
 
