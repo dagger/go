@@ -171,12 +171,18 @@ narrow it.
 
 #### Tests
 
-To give a package a PostgreSQL service, put this line in a Go file in
-that package. The `internal-dev` module must provide a service named
-`postgres`.
+Copy the link that your Dagger CLI lists for the service or container.
+
+```shell
+dagger list services -a -f=link
+dagger list containers -a -f=link
+```
+
+For example, if the CLI lists `dag://#InternalDev.postgres`, put this
+directive in a Go file in the package that needs PostgreSQL.
 
 ```go
-//go:test:dependency postgres dag+service://internal-dev/postgres
+//go:test:dependency postgres dag://#InternalDev.postgres
 ```
 
 The tests can connect to `postgres:5432` if the service listens on port
@@ -187,8 +193,12 @@ your test setup. The directive only connects the service.
 To run the tests in a different container, add a separate directive.
 
 ```go
-//go:test:container dag://internal-dev/test-env
+//go:test:container dag://#InternalDev.testEnv
 ```
+
+Dagger beta.31 and beta.32 list path links. On those versions, use
+`dag+service://internal-dev/postgres` and `dag+container://internal-dev/test-env`
+for the same examples. Dagger also accepts path links on `main`.
 
 You can use either directive alone or both together. Dagger builds test
 binaries with the module's usual Go toolchain. Only the selected package's
@@ -196,8 +206,8 @@ test binary runs in the specified container. The container must have a shell
 and support that binary. It can omit Go. Dagger supplies `otelgotest` if
 the container lacks it. Each package runs independently.
 
-A container address can also name an image. A dependency accepts a
-`dag+service://` or `dag://` link, or an image with a default command.
+Both directives also accept image references. A service image must have a
+default command.
 
 ```go
 //go:test:container docker.io/library/busybox:1.37.0
@@ -380,8 +390,8 @@ tests. The [test directive rules](#tests) also apply to generators.
 The generator container must have Go.
 
 ```go
-//go:generate:container dag://internal-dev/generate-env
-//go:generate:dependency postgres dag+service://internal-dev/postgres
+//go:generate:container dag://#InternalDev.generateEnv
+//go:generate:dependency postgres dag://#InternalDev.postgres
 //go:generate go run ./cmd/schema
 ```
 

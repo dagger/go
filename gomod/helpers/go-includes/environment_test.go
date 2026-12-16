@@ -13,19 +13,19 @@ func TestExecutionEnvironments(t *testing.T) {
 	root := writeTree(t, map[string]string{
 		"go.mod": "module example.com/main\n",
 		"a.go": `package main
-//go:test:container "dag://tools/test"
+//go:test:container "dag://#InternalDev.testEnv"
 //go:test:dependency web nginx:alpine
-//go:generate:dependency db dag://tools/generator-db
+//go:generate:dependency db dag://#Tools.generatorDb
 //go:generate go version
 `,
 		"b_test.go": `package main
-//go:test:container dag://tools/test
-//go:test:dependency db "dag+service://tools/db"
+//go:test:container dag://#InternalDev.testEnv
+//go:test:dependency db "dag://#InternalDev.postgres"
 //go:test:dependency web nginx:alpine
 //go:test:dependencies ignored
 var text = "//go:test:dependency db bogus"
 `,
-		"child/x_test.go":  "package child\n//go:test:dependency db dag://tools/other\n",
+		"child/x_test.go":  "package child\n//go:test:dependency db dag+service://tools/other\n",
 		"nested/go.mod":    "module example.com/nested\n",
 		"nested/x_test.go": "package nested\n//go:test:dependency db dag://tools/nested\n",
 	})
@@ -35,11 +35,11 @@ var text = "//go:test:dependency db bogus"
 	}
 	for file, want := range map[string][]executionEnv{
 		"_root_.testenv.json": {
-			{Directory: ".", Container: "dag://tools/test", Dependencies: []serviceBinding{{"db", "dag+service://tools/db"}, {"web", "nginx:alpine"}}},
-			{Directory: "child", Dependencies: []serviceBinding{{"db", "dag://tools/other"}}},
+			{Directory: ".", Container: "dag://#InternalDev.testEnv", Dependencies: []serviceBinding{{"db", "dag://#InternalDev.postgres"}, {"web", "nginx:alpine"}}},
+			{Directory: "child", Dependencies: []serviceBinding{{"db", "dag+service://tools/other"}}},
 		},
 		"_root_.generateenv.json": {
-			{Directory: ".", Dependencies: []serviceBinding{{"db", "dag://tools/generator-db"}}},
+			{Directory: ".", Dependencies: []serviceBinding{{"db", "dag://#Tools.generatorDb"}}},
 		},
 		"nested.testenv.json": {
 			{Directory: "nested", Dependencies: []serviceBinding{{"db", "dag://tools/nested"}}},
