@@ -280,7 +280,7 @@ type E2e {
     )
     let caller = directory
       .withNewFile("go.mod", "module example.com/fixture\n")
-      .withNewFile("main.go", "package fixture\n//go:generate:container dag://tools/env\n//go:generate:dependency db dag://tools/db\n//go:generate go version\n")
+      .withNewFile("main.go", "package fixture\n//go:generate:container dag://tools/env\n//go:generate:service db dag://tools/db\n//go:generate go version\n")
       .withNewFile("later/main.go", "package later\n//go:generate go version\n")
       .asWorkspace
     assert(gomod.at(".").generateContainer(caller, ".") == "dag://tools/env", "lost generate container")

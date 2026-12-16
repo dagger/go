@@ -3525,10 +3525,10 @@ type GoDev {
       .withServiceBinding("generator-input", service)
   }
 
-  dependencyService: Service! {
+  httpService: Service! {
     container
       .from("busybox:1.37.0")
-      .withNewFile("/www/value", "dependency\n")
+      .withNewFile("/www/value", "service response\n")
       .withExposedPort(8080)
       .asService(args: ["httpd", "-f", "-p", "8080", "-h", "/www"])
   }
@@ -3544,11 +3544,11 @@ type GoDev {
       .withNewFile("main_test.go", ```go
         package fixture
         import ("os"; "os/exec"; "testing")
-        //go:test:dependency postgres dag+service://go-dev/dependency-service
+        //go:test:service postgres dag+service://go-dev/http-service
         func TestDefault(t *testing.T) {
           if os.Getuid() != 1001 { t.Fatal("lost default user") }
           b, err := exec.Command("wget", "-qO-", "http://postgres:8080/value").CombinedOutput()
-          if err != nil || string(b) != "dependency\n" { t.Fatalf("postgres: %s %v", b, err) }
+          if err != nil || string(b) != "service response\n" { t.Fatalf("postgres: %s %v", b, err) }
         }
       ``` + "\n")
       .withNewFile("custom/input.txt", "input\n")
@@ -3557,13 +3557,13 @@ type GoDev {
         import ("os"; "os/exec"; "testing")
         //go:test:include input.txt
         //go:test:container dag://go-dev/generate-env
-        //go:test:dependency backend dag://go-dev/dependency-service
+        //go:test:service backend dag://go-dev/http-service
         func TestCustom(t *testing.T) {
           if os.Getenv("GENERATOR_BASE") != "workspace" || os.Getenv("GOFLAGS") != "-tags=custom" {
             t.Fatal("missing test environment")
           }
           if b, err := os.ReadFile("input.txt"); err != nil || string(b) != "input\n" { t.Fatal("missing input", err) }
-          for host, want := range map[string]string{"backend": "dependency\n", "generator-input": "service binding retained\n"} {
+          for host, want := range map[string]string{"backend": "service response\n", "generator-input": "service binding retained\n"} {
             b, err := exec.Command("wget", "-qO-", "http://"+host+":8080/value").CombinedOutput()
             if err != nil || string(b) != want { t.Fatalf("%s: %s %v", host, b, err) }
           }
@@ -3577,7 +3577,7 @@ type GoDev {
           if _, err := exec.LookPath("go"); err == nil { t.Fatal("unexpected toolchain") }
           if os.Getenv("GENERATOR_BASE") != "" { t.Fatal("inherited sibling container") }
           if err := exec.Command("wget", "-qO-", "http://postgres:8080/value").Run(); err == nil {
-            t.Fatal("inherited sibling dependency")
+            t.Fatal("inherited sibling service")
           }
         }
       ``` + "\n")
@@ -3595,18 +3595,18 @@ type GoDev {
   """
   A binding change resets the generator container but carries the files forward.
   """
-  generationDependenciesCheck(ws: Workspace!): Void @check {
-    let root = "fixtures/generation-dependencies"
+  generationServicesCheck(ws: Workspace!): Void @check {
+    let root = "fixtures/generation-services"
     let fixture = directory
-      .withNewFile("go.mod", "module example.com/generation-dependencies\n\ngo 1.27.3\n")
+      .withNewFile("go.mod", "module example.com/generation-services\n\ngo 1.27.3\n")
       .withNewFile("generate.go", ```go
         package fixture
-        //go:generate:dependency db dag+service://go-dev/dependency-service
+        //go:generate:service db dag+service://go-dev/http-service
         //go:generate sh -ec "wget -qO value.txt http://db:8080/value; touch /state"
       ``` + "\n")
       .withNewFile("a/generate.go", ```go
         package a
-        //go:generate:dependency db dag+service://go-dev/dependency-service
+        //go:generate:service db dag+service://go-dev/http-service
         //go:generate sh -ec "test -f /state; cat ../value.txt > copy.txt"
       ``` + "\n")
       .withNewFile("b/generate.go", ```go
@@ -3617,11 +3617,11 @@ type GoDev {
     let tool = go(generate: [root + "/**"])
     let changes = tool.module(caller, root, findUp: false).generate(caller)
     assert(
-      changes.layer.file(root + "/b/clean.txt").contents == "dependency\n",
+      changes.layer.file(root + "/b/clean.txt").contents == "service response\n",
       "lost generated output",
     )
     let leaf = tool.generators(caller).get(key: root).generate
-    assert(leaf.layer.file(root + "/value.txt").contents == "dependency\n", "generator lost its service")
+    assert(leaf.layer.file(root + "/value.txt").contents == "service response\n", "generator lost its service")
     null
   }
 
@@ -3635,7 +3635,7 @@ type GoDev {
     let fixture = directory
       .withNewFile("go.mod", "module example.com/environment-errors\n\ngo 1.27.3\n")
       .withNewFile("main_test.go", test)
-      .withNewFile("broken/main_test.go", test + "//go:test:dependency db " + missing + "\n")
+      .withNewFile("broken/main_test.go", test + "//go:test:service db " + missing + "\n")
       .withNewFile("conflict/main_test.go", test + "//go:test:container first\n//go:test:container second\n")
     let caller = ws.withDirectory(root, fixture)
     let tool = go(test: [root])
@@ -3903,7 +3903,7 @@ type GoDev {
         package web
         import ("os/exec"; "strings"; "testing")
         //go:test:container docker.io/library/busybox:1.37.0
-        //go:test:dependency web docker.io/library/nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+        //go:test:service web docker.io/library/nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
         func TestWeb(t *testing.T) {
           b, err := exec.Command("wget", "-qO-", "http://web").CombinedOutput()
           if err != nil || !strings.Contains(string(b), "Welcome to nginx!") {
@@ -3911,7 +3911,7 @@ type GoDev {
           }
         }
       ``` + "\n")
-      .withNewFile("broken/main_test.go", "package broken\nimport \"testing\"\n//go:test:dependency db dag+service://missing/db\nfunc TestBroken(t *testing.T) {}\n")
+      .withNewFile("broken/main_test.go", "package broken\nimport \"testing\"\n//go:test:service db dag+service://missing/db\nfunc TestBroken(t *testing.T) {}\n")
     selectedCheck(ws, fixture, ["--go-package=web"], passed: 1)
   }
 

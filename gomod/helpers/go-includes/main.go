@@ -369,8 +369,8 @@ func (d goDirective) line() (string, string, bool) {
 	name := line[:nameEnd]
 	switch name {
 	case "go:embed", "go:generate",
-		"go:test:include", "go:test:container", "go:test:dependency",
-		"go:generate:include", "go:generate:container", "go:generate:dependency":
+		"go:test:include", "go:test:container", "go:test:service",
+		"go:generate:include", "go:generate:container", "go:generate:service":
 		return name, line[nameEnd:], true
 	}
 	return "", "", false

@@ -182,7 +182,7 @@ For example, if the CLI lists `dag://#InternalDev.postgres`, put this
 directive in a Go file in the package that needs PostgreSQL.
 
 ```go
-//go:test:dependency postgres dag://#InternalDev.postgres
+//go:test:service postgres dag://#InternalDev.postgres
 ```
 
 The tests can connect to `postgres:5432` if the service listens on port
@@ -211,10 +211,10 @@ default command.
 
 ```go
 //go:test:container docker.io/library/busybox:1.37.0
-//go:test:dependency web docker.io/library/nginx:1.28.0-alpine
+//go:test:service web docker.io/library/nginx:1.28.0-alpine
 ```
 
-Use one dependency line per hostname. Identical declarations in the same
+Use one `:service` directive per hostname. Identical declarations in the same
 directory count once. Conflicting containers or addresses for the same
 hostname cause an error that identifies both declarations. The directives
 apply to the directory that contains them. A child directory has its own
@@ -391,7 +391,7 @@ The generator container must have Go.
 
 ```go
 //go:generate:container dag://#InternalDev.generateEnv
-//go:generate:dependency postgres dag://#InternalDev.postgres
+//go:generate:service postgres dag://#InternalDev.postgres
 //go:generate go run ./cmd/schema
 ```
 
@@ -604,7 +604,7 @@ you can act on. The scan catches the same fault and says
 reached import, as the go command resolves them without a `replace`. `--test`
 also follows `go:test:include`, and `--generate`
 also follows `go:generate:include` and the modules a `go:generate go -C`
-reaches. Each flag also collects its own `:container` and `:dependency`
+reaches. Each flag also collects its own `:container` and `:service`
 directives. A lint run asks for neither, because golangci-lint and Staticcheck
 type check the code rather than run it.
 

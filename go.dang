@@ -1613,7 +1613,7 @@ type GoModule {
   ): [GoExecutionEnv!]! {
     let stem = if (path == ".") { "_root_" } else { path }
     let data = scan.file(stem + "." + operation + "env.json").contents
-    let records = JSON.decode(data) :: [{{directory: String!, container: String!, dependencies: [{{name: String!, address: String!}}!]!, failure: String!}}!]!
+    let records = JSON.decode(data) :: [{{directory: String!, container: String!, services: [{{name: String!, address: String!}}!]!, failure: String!}}!]!
     records.filter { record => dirs.contains(record.directory) }.map { record =>
       {
         if (record.failure != "") { raise record.failure }
@@ -1621,7 +1621,7 @@ type GoModule {
           path: record.directory,
           key: JSON.encode({{
             container: record.container,
-            dependencies: record.dependencies
+            services: record.services
           }}),
           container: if (record.container == "") {
             null
@@ -1630,8 +1630,8 @@ type GoModule {
             selected.id
             selected
           },
-          bindings: record.dependencies.map { binding =>
-            let service = dependencyService(ws, binding.address)
+          bindings: record.services.map { binding =>
+            let service = resolveService(ws, binding.address)
             service.id
             GoServiceBinding(name: binding.name, service: service)
           },
@@ -1649,7 +1649,7 @@ type GoModule {
 
   # A DAG link names a configured service. For an image, keep its default
   # command and ask Dagger to wait for the ports the image exposes.
-  let dependencyService(ws: Workspace!, address: String!): Service! {
+  let resolveService(ws: Workspace!, address: String!): Service! {
     if (address.hasPrefix("dag://") or address.hasPrefix("dag+service://")) {
       ws.resolve(address).service
     } else {

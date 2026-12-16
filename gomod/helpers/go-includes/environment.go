@@ -11,10 +11,10 @@ import (
 // Only directories with directives need a record. A bad test environment
 // belongs to its package, so listing or running a sibling still works.
 type executionEnv struct {
-	Directory    string           `json:"directory"`
-	Container    string           `json:"container"`
-	Dependencies []serviceBinding `json:"dependencies"`
-	Failure      string           `json:"failure"`
+	Directory string           `json:"directory"`
+	Container string           `json:"container"`
+	Services  []serviceBinding `json:"services"`
+	Failure   string           `json:"failure"`
 }
 
 type serviceBinding struct {
@@ -33,7 +33,7 @@ func executionEnvs(directives []goDirective, operation string) []executionEnv {
 	envs := []executionEnv{}
 	for _, d := range directives {
 		name, _, _ := d.line()
-		if name != prefix+"container" && name != prefix+"dependency" {
+		if name != prefix+"container" && name != prefix+"service" {
 			continue
 		}
 		dir := path.Dir(d.filePath)
@@ -41,7 +41,7 @@ func executionEnvs(directives []goDirective, operation string) []executionEnv {
 		if !ok {
 			i = len(envs)
 			byDir[dir] = i
-			envs = append(envs, executionEnv{Directory: dir, Dependencies: []serviceBinding{}})
+			envs = append(envs, executionEnv{Directory: dir, Services: []serviceBinding{}})
 		}
 		env := &envs[i]
 		if env.Failure != "" {
@@ -68,12 +68,12 @@ func executionEnvs(directives []goDirective, operation string) []executionEnv {
 		if binding.Name == "" {
 			env.Container = binding.Address
 		} else {
-			env.Dependencies = append(env.Dependencies, binding)
+			env.Services = append(env.Services, binding)
 		}
 	}
 	// A different declaration order must not change the container's identity.
 	for _, env := range envs {
-		slices.SortFunc(env.Dependencies, func(a, b serviceBinding) int { return strings.Compare(a.Name, b.Name) })
+		slices.SortFunc(env.Services, func(a, b serviceBinding) int { return strings.Compare(a.Name, b.Name) })
 	}
 	return envs
 }
