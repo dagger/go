@@ -20,6 +20,20 @@ type E2e {
     null
   }
 
+  """
+  The library and the module it returns keep distinct APIs under beta.26's
+  naming rules. Collapsing both types to Gomod loses the library's helpers.
+  """
+  moduleTypesCheck: Void @check {
+    let version = gomod.defaultGoVersion
+    assert(gomod.goImage(version) == gomod.toolImage, "the default version's Go image is not the tools' digest: " + gomod.goImage(version))
+    assert(gomod.goImage("1.26") == "golang:1.26-alpine", "another version's Go image is not its tag: " + gomod.goImage("1.26"))
+    let mod = gomod.at(embedPath)
+    assert(mod.path == embedPath, "the library did not return a module")
+    assert(mod.selected([embedPath]), "the returned module lost its selection API")
+    null
+  }
+
   let selects(patterns: [String!]!, path: String!): Boolean! {
     gomod.at(path).selected(patterns)
   }
@@ -113,6 +127,12 @@ type E2e {
     let roots = gomod.projectRoots(ws, markers)
     assert(roots.contains(projectsPath), "a marker above its modules did not root a project")
     assert(roots.contains(projectsPath + "/notes") == false, "a marker with no Go code rooted a project")
+    let selected = gomod.projectRoots(ws, markers, select: ["!" + projectsPath + "/inner"])
+    assert(selected.contains(projectsPath), "a selection dropped a root it does not exclude")
+    assert(
+      selected.contains(projectsPath + "/inner/quiet") == false,
+      "a selection kept a root below an excluded path",
+    )
     assert(
       gomod.projectRoot(ws, projectsPath + "/inner/quiet", markers) == projectsPath + "/inner/quiet",
       "lookup passed over the nearest marker",
@@ -222,6 +242,14 @@ type E2e {
       "caller-supplied extra pattern was not mounted",
     )
     assert(
+      mod.source(ws, extra: ["!" + embedPath + "/embed_test.go"]).glob("**/*").contains(embedPath + "/embed_test.go") == false,
+      "a negated extra pattern did not take back a Go file",
+    )
+    assert(
+      mod.source(ws, extra: ["./!" + embedPath + "/embed_test.go"]).glob("**/*").contains(embedPath + "/embed_test.go") == false,
+      "a negated extra pattern written with ./ did not take back a Go file",
+    )
+    assert(
       mod.testData(ws).file(embedPath + "/testdata/fixture.txt").contents.contains("mounted from testdata"),
       "testdata was not mounted",
     )
@@ -250,6 +278,13 @@ type E2e {
       dirs.contains(generatePath + "/nested") == false,
       "a nested module's generate directory leaked into its parent",
     )
+    let caller = directory
+      .withNewFile("go.mod", "module example.com/fixture\n")
+      .withNewFile("main.go", "package fixture\n//go:generate:container dag://tools/env\n//go:generate:dependency db dag://tools/db\n//go:generate go version\n")
+      .withNewFile("later/main.go", "package later\n//go:generate go version\n")
+      .asWorkspace
+    assert(gomod.at(".").generateContainer(caller, ".") == "dag://tools/env", "lost generate container")
+    assert(gomod.at(".").generateContainer(caller, "later") == "", "inherited generate container")
     null
   }
 
@@ -319,12 +354,167 @@ type E2e {
   }
 
   """
-  The source scanner's own unit tests.
+  The helper tools' builds are keyed by their own source alone: built from
+  two dagger/go sources that differ only in a file outside the tools, as two
+  dagger/go versions that leave the tools as they are do, an exec that mounts
+  go-includes, or one that mounts gohdr, runs once.
+  """
+  toolKeyCheck(ws: Workspace!): Void @check {
+    let sources = ["one", "two"].map { mark =>
+      ws.directory("/", include: ["gomod/helpers/**"]).withNewFile("unrelated", mark)
+    }
+    let goIncludes = sources.map { source =>
+      container
+        .from("alpine:3.22")
+        .withMountedFile(
+          "/go-includes",
+          gomod.includesHelperBinaryFrom(source.directory("gomod/helpers/go-includes"), gomod.hostPlatform),
+        )
+        .withExec(["cat", "/proc/sys/kernel/random/uuid"])
+        .stdout
+    }
+    assert(goIncludes[0] == goIncludes[1], "an exec that mounts go-includes ran again for another source holding the same go-includes")
+    let gohdr = sources.map { source =>
+      container
+        .from("alpine:3.22")
+        .withMountedDirectory("/gohdr", gomod.gohdrFrom(source.directory("gomod/helpers/gohdr")))
+        .withExec(["cat", "/proc/sys/kernel/random/uuid"])
+        .stdout
+    }
+    assert(gohdr[0] == gohdr[1], "an exec that mounts gohdr ran again for another source holding the same gohdr")
+    null
+  }
+
+  """
+  A module proxy that fails the first request for each file of
+  example.com/flaky@v1.0.0 with a 502, and serves it after that.
+  """
+  let flakyProxySource: String! = """
+    package main
+
+    import (
+    	"archive/zip"
+    	"bytes"
+    	"net/http"
+    	"sync"
+    )
+
+    func main() {
+    	mod := "module example.com/flaky\\n\\ngo 1.21\\n"
+    	var buf bytes.Buffer
+    	z := zip.NewWriter(&buf)
+    	for name, body := range map[string]string{"go.mod": mod, "flaky.go": "package flaky\\n"} {
+    		w, _ := z.Create("example.com/flaky@v1.0.0/" + name)
+    		w.Write([]byte(body))
+    	}
+    	z.Close()
+    	files := map[string][]byte{
+    		"/example.com/flaky/@v/v1.0.0.info": []byte(`{"Version":"v1.0.0"}`),
+    		"/example.com/flaky/@v/v1.0.0.mod":  []byte(mod),
+    		"/example.com/flaky/@v/v1.0.0.zip":  buf.Bytes(),
+    	}
+    	var mu sync.Mutex
+    	asked := map[string]bool{}
+    	http.ListenAndServe(":8080", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+    		body, ok := files[r.URL.Path]
+    		if !ok {
+    			http.NotFound(w, r)
+    			return
+    		}
+    		mu.Lock()
+    		again := asked[r.URL.Path]
+    		asked[r.URL.Path] = true
+    		mu.Unlock()
+    		if !again {
+    			http.Error(w, "flaky", http.StatusBadGateway)
+    			return
+    		}
+    		w.Write(body)
+    	}))
+    }
+    """
+
+  """
+  A proxy error on a module's .info, .mod or zip is retried on the proxy
+  before falling through to the origin, whose fetch needs git, which the
+  golang image lacks: the download from a proxy that fails each file once
+  succeeds. The go command remembers a failed .info or .mod per proxy entry,
+  so a GOPROXY naming the same proxy twice the same way never asked it again
+  and reported the proxy's failure as a missing git.
+  """
+  goProxyRetryCheck: Void @check {
+    let image = "golang:" + gomod.scannerVersion + "-alpine"
+    let proxy = container
+      .from(image)
+      .withNewFile("/src/main.go", flakyProxySource)
+      .withWorkdir("/src")
+      .withExec(["go", "mod", "init", "flakyproxy"])
+      .withExec(["go", "build", "-o", "/usr/local/bin/flakyproxy", "."])
+      .withExposedPort(8080)
+      .asService(args: ["flakyproxy"])
+    container
+      .from(image)
+      .withServiceBinding("flaky-proxy", proxy)
+      .withEnvVariable("GOPROXY", gomod.retryingGoProxy("http://flaky-proxy:8080"))
+      .withEnvVariable("GOSUMDB", "off")
+      .withWorkdir("/tmp")
+      .withExec(["go", "mod", "download", "-x", "example.com/flaky@v1.0.0"])
+      .sync
+    null
+  }
+
+  """
+  The image a download that falls back to a module's origin runs again in
+  has the version control commands the go command fetches public modules
+  with, and the Go of scannerVersion: a bump of one without the other
+  fails here.
+  """
+  vcsImageCheck: Void @check {
+    let out = container
+      .from(gomod.vcsImage)
+      .withExec(["sh", "-c", "set -e; git --version; hg --version >/dev/null; svn --version --quiet >/dev/null; go env GOVERSION"])
+      .stdout
+    assert(out.contains("go" + gomod.scannerVersion + "."), "vcsImage is not Go " + gomod.scannerVersion + ": " + out)
+    null
+  }
+
+  """
+  A go directive newer than the pinned image's patch keeps that patch: the
+  image sets GOTOOLCHAIN=local, so an older Go refuses the module.
+  """
+  goPatchVersionCheck: Void @check {
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/newer\n\ngo 1.27.999\n")
+      .withNewFile("newer.go", "package newer\n")
+      .asWorkspace
+    let newer = gomod.at(".").goVersion(ws)
+    assert(newer == "1.27.999", "the go directive's patch was lost: " + (newer ?? "<null>"))
+    assert(
+      ["1.27", "1.27.1", "1.27.3", "1.26.5", "1.28"].map { v => gomod.toolchainVersion(v) } == ["1.27", "1.27", "1.27", "1.26", "1.28"],
+      "a directive the pinned image or a series tag satisfies left it",
+    )
+    let pinned = container.from(gomod.toolImage).withExec(["go", "env", "GOVERSION"]).stdout.trimSpace
+    assert(pinned == "go" + gomod.scannerPatchVersion, "the pinned image is not scannerPatchVersion: " + pinned)
+    null
+  }
+
+  """
+  The unit tests of the library's helpers: the source scanner, the test
+  report indexer and the per-package build's gohdr.
   """
   helperCheck(ws: Workspace!): Void @check {
-    gomod
-      .withGoCaches(container.from("golang:" + gomod.scannerVersion + "-alpine"))
-      .withDirectory("/src", ws.directory("/" + helperPath))
+    [helperPath, "gomod/helpers/go-test-report"].map { helper =>
+      gomod
+        .withGoCaches(container.from("golang:" + gomod.scannerVersion + "-alpine"))
+        .withDirectory("/src", ws.directory("/" + helper))
+        .withWorkdir("/src")
+        .withExec(["go", "test", "./..."])
+        .sync
+    }
+    # No Go cache volumes: Dagger caches the run by its inputs.
+    container
+      .from("golang:" + gomod.scannerVersion + "-alpine")
+      .withDirectory("/src", ws.directory("/gomod/helpers/gohdr"))
       .withWorkdir("/src")
       .withExec(["go", "test", "./..."])
       .sync

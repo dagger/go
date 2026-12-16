@@ -21,25 +21,6 @@ type Gomod {
   """
   includeExtraFiles: [String!]! = []
 
-  """
-  Resolve DAG service links or images and bind them to a container by name.
-  """
-  withServiceDependencies(ws: Workspace!, ctr: Container!, bindings: [String!]!): Container! {
-    bindings.reduce(ctr) { current, binding =>
-      let parts = binding.split("\t")
-      let address = parts[1] ?? ""
-      let service = if (address.hasPrefix("dag://") or address.hasPrefix("dag+service://")) {
-        ws.resolve(address).service
-      } else {
-        let image = ws.resolve(address).container
-        image.exposedPorts.{{port, protocol}}.reduce(image) { ready, port =>
-          ready.withExposedPort(port.port, protocol: port.protocol)
-        }.asService
-      }
-      current.withServiceBinding(parts[0] ?? "", service)
-    }
-  }
-
   new(
     """
     Extra workspace-root include patterns mounted for every module's commands.
@@ -67,15 +48,36 @@ type Gomod {
     ws: Workspace!,
     include: [String!]! = [],
     exclude: [String!]! = [],
-  ): [GoMod!]! {
+  ): [Module!]! {
     # Answered from the workspace directly rather than from the scan, so that
     # listing modules never builds or runs the scanner.
-    ws
+    let declared = ws
       .findRoots(markers: ["go.mod"])
       .map { root => workspaceRootPath(ws, root) }
-      .filter { modPath => at(modPath).isGoModule(ws) }
       .filter { modPath => pathIncluded(ws, modPath, include, exclude) }
       .map { modPath => at(modPath) }
+      .filter { mod => mod.declaresModule(ws) }
+    let byModule = goFilesByModule(ws, declared)
+    let none: [String!]! = []
+    declared
+      .map { mod => mod.withGoFiles(byModule.get(mod.path) ?? none) }
+      .filter { mod => mod.goFiles!.length > 0 }
+  }
+
+  # Each module's own Go files, keyed by module path, as Module.unsortedOwnFiles
+  # lists them. Globbing once per module was a workspace call per module, and
+  # each module's glob covered the modules nested in it again; this globs once
+  # per outermost module and gives each file to the deepest module root above
+  # it.
+  let goFilesByModule(ws: Workspace!, mods: [Module!]!): Map[[String!]!]! {
+    let none: Map[[String!]!]! = [:]
+    mods
+      .filter { mod =>
+        mods.any { other =>
+          other.path != mod.path and (other.path == "." or mod.path.hasPrefix(other.path + "/"))
+        } == false
+      }
+      .reduce(none) { byModule, top => top.withOwnGoFilesBelow(ws, byModule) }
   }
 
   """
@@ -85,7 +87,7 @@ type Gomod {
   path is taken as a module root and no lookup happens, which is what lets a
   caller ask about a root that does not exist on disk.
   """
-  module(ws: Workspace!, path: String!, findUp: Boolean! = true): GoMod! {
+  module(ws: Workspace!, path: String!, findUp: Boolean! = true): Module! {
     at(if (findUp) { findRootUp(ws, path) } else { path })
   }
 
@@ -98,8 +100,8 @@ type Gomod {
   "is this root selected?" or "what does this root mount?" should not oblige it
   to carry a Workspace it has no other use for.
   """
-  at(path: String!): GoMod! {
-    GoMod(path: normalize(path), includeExtraFiles: includeExtraFiles)
+  at(path: String!): Module! {
+    Module(path: normalize(path), includeExtraFiles: includeExtraFiles, goFiles: null)
   }
 
   """
@@ -110,19 +112,27 @@ type Gomod {
   A linter's configuration applies to the directory it sits in and everything
   below, so that directory is the natural unit to lint, whatever Go modules it
   happens to cross.
+
+  `select` takes a tool's selection patterns, as `Module.selected` reads them.
+  Roots they leave out are dropped before their Go modules are worked out,
+  which takes several workspace calls per root: a vendor tree full of
+  dependencies' own linter configs would otherwise cost those calls for every
+  one of them.
   """
   projectRoots(
     ws: Workspace!,
     markers: [String!]!,
     include: [String!]! = [],
     exclude: [String!]! = [],
+    select: [String!]! = [],
   ): [String!]! {
     ws
       .findRoots(markers: markers)
       .map { root => workspaceRootPath(ws, root) }
       .uniq
-      .filter { root => projectScopes(ws, root, markers).length > 0 }
+      .filter { root => at(root).selected(select) }
       .filter { root => pathIncluded(ws, root, include, exclude) }
+      .filter { root => projectScopes(ws, root, markers).length > 0 }
   }
 
   """
@@ -235,6 +245,259 @@ type Gomod {
   }
 
   """
+  The container go-includes runs in, before a workspace is mounted: the
+  helper (includesHelperBinary) for the engine's platform in a pinned image,
+  so it is the same for every module.
+  """
+  includesHelper: Container! {
+    # No cache volumes: the scan is an ordinary result, which another engine
+    # can pull from the remote cache.
+    container
+      .from(toolImage)
+      # The same download retry as withGoCaches.
+      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withoutEntrypoint
+      .withFile("/usr/local/bin/go-includes", includesHelperBinary(hostPlatform))
+  }
+
+  """
+  The header pack of source's Go files and go.mod files alone, as the
+  workspace's scan writes the workspace's (go-includes): what a build of
+  source plans from. Keyed by its content.
+  """
+  headersOf(source: Directory!): File! {
+    includesHelper
+      .withMountedDirectory("/ws", source)
+      .withExec(["go-includes", "--headers-only", "--root", "/ws", "--output-dir", "/output"])
+      .file("/output/_headers_.gohdr")
+      .sync(keyByContent: true)
+  }
+
+  """
+  go-includes for a platform, GOOS/GOARCH, built from gomod's own source in
+  a pinned image by the engine's own Go toolchain, and declared as made for
+  that platform: an engine of that platform finds the one an engine of
+  another platform built. A cache that pre-warms Go builds, such as an
+  engine image's, holds it.
+  """
+  includesHelperBinary(platform: String!): File! {
+    includesHelperBinaryFrom(currentModule.source.directory("helpers/go-includes"), platform)
+  }
+
+  """
+  go-includes for a platform, as includesHelperBinary builds it, from source,
+  the directory that holds it. Its build is keyed by the content of the files
+  it builds from (toolSource), so a source that holds the same go-includes,
+  such as another dagger/go's that leaves it as it is, gives the same build.
+  """
+  includesHelperBinaryFrom(source: Directory!, platform: String!): File! {
+    let target = platform.split("/")
+    container.from(toolImage)
+      # The same download retry as withGoCaches.
+      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withEnvVariable("GOOS", target.takeFirst(1).join(""))
+      .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
+      .withoutEntrypoint
+      .withWorkdir("/helpers/go-includes")
+      .withDirectory("/helpers/go-includes", toolSource(source))
+      # A fresh engine compiles the standard library for this build, and
+      # skipping inlining there cuts the build by about a quarter. The scan
+      # loses about 25 ms without inlining, and the GC setting it runs with
+      # wins that back (see go-includes/main.go).
+      .withExec(["go", "build", "-gcflags=std=-l", "-o", "/out/go-includes", "."])
+      .directory("/out")
+      .withPlatform(platform: (platform :: Platform!))
+      .file("go-includes")
+  }
+
+  """
+  gohdr (helpers/gohdr), the per-package build's tool, for every machine an
+  engine runs on (machineTools). "gohdr unpack" writes out a header pack, the
+  scan's copy of each Go file up to the end of its imports, for a build's
+  plan, and lists the pack's Go files in directories named like Go files.
+  "gohdr weigh" weighs the plan's steps by the Go source they compile.
+  "gohdr cc" answers the plan's C compiler probes. "gohdr linkid" makes a
+  link's build ID.
+  """
+  gohdr: Directory! {
+    gohdrFrom(currentModule.source.directory("helpers/gohdr"))
+  }
+
+  """
+  gohdr, as gohdr builds it, from source, the directory that holds it. Its
+  build is keyed by the content of the files it builds from (toolSource), so
+  a source that holds the same gohdr, such as another dagger/go's that leaves
+  gohdr as it is, gives the same build.
+  """
+  gohdrFrom(source: Directory!): Directory! {
+    machineTools("gohdr", toolSource(source), ".")
+  }
+
+  # What a tool is built from: the Go files of the package in source that
+  # aren't tests', and its go.mod and go.sum, each keyed by its
+  # content. A module's source is keyed by the whole module, so a tool built
+  # from it would be built again, and every exec that mounts it would run
+  # again, for each dagger/go, even one that leaves the tool as it is. A file
+  # keyed by its content is the same for any source that holds the same bytes
+  # at the same path, as every dagger/go's source does for a tool it leaves as
+  # it is.
+  let toolSource(source: Directory!): Directory! {
+    let names = source.glob("*").filter { name =>
+      (name.hasSuffix(".go") and name.hasSuffix("_test.go") == false) or name == "go.mod" or name == "go.sum"
+    }
+    directory.withFiles(".", names.map { name => source.file(name).sync(keyByContent: true) })
+  }
+
+  """
+  golangci-lint's write-manifest, which writes the manifest.json of a
+  directory of per-package archives in the format its export driver reads,
+  for every machine an engine runs on (machineTools).
+
+  Its build is keyed by the content of the files it builds from
+  (toolSource), the manifest package and its main package. Keyed by its
+  checkout, it would be found only on an engine of the platform that built
+  it: an engine learns a checkout's content key only once the checkout has
+  run, so the engine that built it, which hadn't checked it out, keyed the
+  build by the checkout's recipe, and an engine that reads the checkout from
+  a cache, such as a fresh engine of an image made on another platform,
+  keys it by the checkout's content, and builds it again.
+  """
+  writeManifest: Directory! {
+    let source = writeManifestSource
+    let files = toolSource(source)
+      .withDirectory("cmd/write-manifest", toolSource(source.directory("cmd/write-manifest")))
+    machineTools("write-manifest", files, "./cmd/write-manifest")
+  }
+
+  """
+  The module write-manifest is built from: the manifest module beside
+  golangci-lint's export driver, at golangciLintCommit, which needs only the
+  standard library. A cache that is to hold write-manifest's build, such as
+  an engine image's, holds it too: an engine reads its files to find the
+  build (writeManifest), so a fresh engine need not fetch them.
+  """
+  writeManifestSource: Directory! {
+    git("https://github.com/dagger/golangci-lint")
+      .commit(golangciLintCommit)
+      .tree
+      .directory("helpers/export-driver/manifest")
+  }
+
+  """
+  The dagger/golangci-lint commit whose manifest module write-manifest is
+  built from, in the format its export driver at that commit reads.
+  """
+  let golangciLintCommit: String! = "7d9cbaf83a85addefb99346297301eeb321d98c6"
+
+  """
+  otelgotest for a platform, GOOS/GOARCH: the runner a Go test binary runs
+  under, which runs it as go test -json runs one and reports its tests as
+  spans. otel-go's, at otelGoCommit, built as testTool builds a tool.
+
+  One call for every test of every module, so a test pays for one request
+  rather than for its build's.
+  """
+  otelgotest(platform: String!): File! {
+    testTool(otelGoSource, "./cmd/otelgotest", "otelgotest", platform)
+  }
+
+  """
+  go-test-report (helpers/go-test-report) for a platform, GOOS/GOARCH: it
+  turns a package's go test -json report into one result per selected test.
+  Built from gomod's own source as testTool builds a tool, keyed by the
+  content of the files it builds from (toolSource), as gohdr is.
+  """
+  goTestReport(platform: String!): File! {
+    testTool(
+      toolSource(currentModule.source.directory("helpers/go-test-report")),
+      ".",
+      "go-test-report",
+      platform,
+    )
+  }
+
+  # The module otelgotest is built from: otel-go at otelGoCommit, with the Go
+  # files that aren't tests' and its go.mod and go.sum, each keyed by its
+  # content, for the reason writeManifest gives.
+  let otelGoSource: Directory! {
+    let tree = git("https://github.com/dagger/otel-go").commit(otelGoCommit).tree
+    let names = (["go.mod", "go.sum"] + tree.glob("*.go") + tree.glob("**/*.go")).uniq.filter { name =>
+      name.hasSuffix("_test.go") == false and name.split("/").contains("testdata") == false
+    }
+    names.reduce(directory) { dir, name =>
+      dir.withFile(name, tree.file(name).sync(keyByContent: true))
+    }
+  }
+
+  # The otel-go commit otelgotest is built from: one with its prebuilt mode,
+  # which runs a test binary as go test -json runs one. otel-go main after
+  # v1.47.0, whose tag predates the semconv v1.43.0 fix.
+  let otelGoCommit: String! = "e79f0e10530fd3b464640e2fb2036ca19d9c4382"
+
+  # A tool a test container runs: the main package pkg of source, a Go
+  # module, as name, for platform. Built in the pinned image whatever the
+  # module under test sets, so a module pinned to an older Go still gets it;
+  # without cgo, so it runs in whatever image the tests run in; and declared
+  # as made for platform, as includesHelperBinary is.
+  let testTool(
+    source: Directory!,
+    pkg: String!,
+    name: String!,
+    platform: String!,
+  ): File! {
+    let target = platform.split("/")
+    container
+      .from(toolImage)
+      # The same download retry as withGoCaches.
+      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withEnvVariable("CGO_ENABLED", "0")
+      .withEnvVariable("GOOS", target.takeFirst(1).join(""))
+      .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
+      .withoutEntrypoint
+      .withMountedDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(
+        ["go", "build", "-o", "/out/" + name, pkg],
+        disableDaggerInDagger: true,
+        noInit: true,
+      )
+      .directory("/out")
+      .withPlatform(platform: (platform :: Platform!))
+      .file(name)
+  }
+
+  # A tool's directory: the main package pkg of source, built for each
+  # machine an engine runs on under that machine's uname -m, and at name a
+  # script that runs the one for the exec's machine. Each is built in the
+  # pinned image, statically, so it runs in whatever image a build runs it
+  # in. An exec that mounts it is the same on every machine, so what it makes
+  # is the same whichever machine's tool ran.
+  #
+  # Its contents are the same whichever engine builds it and whatever a build
+  # targets: both binaries are cross-compiled from the same source and image.
+  # So it is declared for one platform (Directory.withPlatform) for every
+  # build: an engine of another platform, or an engine image made on one,
+  # then finds the one that was built, without building it again.
+  let machineTools(name: String!, source: Directory!, pkg: String!): Directory! {
+    directory
+      .withNewFile(name, "#!/bin/sh\nexec \"${0%/*}/$(uname -m)/" + name + "\" \"$@\"\n", permissions: 493)
+      .withFile("x86_64/" + name, toolBinary(source, pkg, "amd64"))
+      .withFile("aarch64/" + name, toolBinary(source, pkg, "arm64"))
+      .withPlatform(platform: ("linux/amd64" :: Platform!))
+  }
+
+  let toolBinary(source: Directory!, pkg: String!, goarch: String!): File! {
+    container.from(toolImage)
+      .withEnvVariable("CGO_ENABLED", "0")
+      .withEnvVariable("GOOS", "linux")
+      .withEnvVariable("GOARCH", goarch)
+      .withMountedDirectory("/src", source)
+      .withWorkdir("/src")
+      .withExec(["go", "build", "-o", "/out", pkg], disableDaggerInDagger: true, noInit: true)
+      .file("/out")
+  }
+
+  """
   Scanner container that computes includes for every module in one local pass
   over a content-addressed Go-source snapshot of the workspace. It reads the
   snapshot from the local filesystem, so the exec caches on source content and
@@ -245,13 +508,56 @@ type Gomod {
   container: the engine builds and runs it once for the whole workspace.
   """
   let scanner(ws: Workspace!): Container! {
-    withGoCaches(container.from("golang:" + scannerVersion + "-alpine"))
-      .withoutEntrypoint
-      .withWorkdir("/helpers/go-includes")
-      .withDirectory("/helpers/go-includes", currentModule.source.directory("helpers/go-includes"))
-      .withExec(["go", "build", "-o", "/usr/local/bin/go-includes", "."])
-      .withDirectory("/ws", ws.directory("/", include: ["**/*.go", "**/go.mod"]))
+    # The helper's build doesn't depend on the workspace, so it runs while the
+    # workspace syncs: the fields of {{ }} run at once. Left in one chain, the
+    # sync would come first, as the chain's argument.
+    let parts = {{
+      helper: includesHelper.sync,
+      source: goSource(ws).sync
+    }}
+    parts
+      .helper
+      .withMountedDirectory("/ws", parts.source)
       .withWorkdir("/ws")
+  }
+
+  """
+  Include patterns for every file in the workspace that a Go build can need
+  and that its name alone picks out: Go files, cgo and assembly sources,
+  go.mod, go.sum and the rest of a module's includeBase, at any depth.
+  """
+  goSourceInclude: [String!]! = [
+    "**/*.go",
+    "**/*.c",
+    "**/*.cc",
+    "**/*.cpp",
+    "**/*.cxx",
+    "**/*.h",
+    "**/*.hh",
+    "**/*.hpp",
+    "**/*.hxx",
+    "**/*.s",
+    "**/*.S",
+    "**/*.syso",
+    "**/go.mod",
+    "**/go.sum",
+    "**/go.work",
+    "**/go.work.sum",
+    "vendor/modules.txt",
+    "**/default.pgo",
+  ]
+
+  """
+  The workspace's files that goSourceInclude matches.
+
+  The scan reads it, and so does every module's source, so a build reads them
+  from the client once: the engine answers a repeated workspace read from the
+  same session without reading again. A module's source reads again only the
+  patterns this doesn't cover, such as its embedded files, whose patterns name
+  the directories they are in, so that read skips the rest of the workspace.
+  """
+  goSource(ws: Workspace!): Directory! {
+    ws.directory("/", include: goSourceInclude)
   }
 
   """
@@ -260,6 +566,8 @@ type Gomod {
 
   One scan serves the whole workspace and every tool in it, so for a given mode
   every module produces the same exec and reads its own slice of the result.
+  Test settings passed for discovery make a scan of their own, so a tool whose
+  tests build with other tags, toolchain or cgo runs one more.
   This is the causal data behind every include list here; reach for the named
   fields on a module before this.
   """
@@ -267,11 +575,27 @@ type Gomod {
     ws: Workspace!,
     test: Boolean! = false,
     generate: Boolean! = false,
+    """
+    GOFLAGS go test runs with. Discovery lists only the tests go test builds,
+    so it needs their build tags.
+    """
+    goflags: String! = "",
+    """
+    The Go toolchain go test runs with, when not each module's go.mod version.
+    """
+    goVersion: String! = "",
+    """
+    Whether go test builds with cgo.
+    """
+    cgo: Boolean! = false,
   ): Directory! {
     let testFlags = if (test) { ["--test"] } else { [] }
     let generateFlags = if (generate) { ["--generate"] } else { [] }
+    let goflagsFlags = if (goflags == "") { [] } else { ["--goflags", goflags] }
+    let versionFlags = if (goVersion == "") { [] } else { ["--go-version", goVersion] }
+    let cgoFlags = if (cgo) { ["--cgo"] } else { [] }
     scanner(ws)
-      .withExec(["go-includes", "--all", "--output-dir", "/output"] + testFlags + generateFlags)
+      .withExec(["go-includes", "--output-dir", "/output"] + testFlags + generateFlags + goflagsFlags + versionFlags + cgoFlags)
       .directory("/output")
   }
 
@@ -317,6 +641,25 @@ type Gomod {
   }
 
   """
+  Workspace directories holding Go files that patterns match, in Dagger's own
+  glob syntax: a pattern selects the directories of the files `<pattern>/*.go`
+  matches. Every module's package listing asks for the same directories, so
+  as a call here they are globbed once per listing rather than once per module.
+  """
+  goFileDirectories(ws: Workspace!, patterns: [String!]!): [String!]! {
+    let empty: [String!]! = []
+    patterns.reduce(empty) { dirs, pattern =>
+      dirs + ws
+        .glob(pattern.trimSuffix("/") + "/*.go")
+        .filter { file => file.hasSuffix("/") == false }
+        .map { file =>
+          let dir = file.split("/").dropLast(1).join("/")
+          if (dir == "") { "." } else { dir }
+        }
+    }
+  }
+
+  """
   Selection patterns as written, with the beta engines' JSON-fragment spelling
   removed.
 
@@ -334,13 +677,41 @@ type Gomod {
   A container with the shared Go module and build caches mounted, so every tool
   in the workspace warms one download cache and one build cache rather than
   one each.
+
+  Module downloads also retry (retryingGoProxy). A container that sets its own
+  GOPROXY keeps it.
   """
   withGoCaches(ctr: Container!): Container! {
-    ctr
+    let cached = ctr
       .withMountedCache("/go/pkg/mod", cacheVolume("go-mod"))
       .withEnvVariable("GOMODCACHE", "/go/pkg/mod")
       .withMountedCache("/root/.cache/go-build", cacheVolume("go-build"))
       .withEnvVariable("GOCACHE", "/root/.cache/go-build")
+    if ((ctr.envVariable("GOPROXY") ?? "") == "") {
+      cached.withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+    } else {
+      cached
+    }
+  }
+
+  """
+  A GOPROXY that asks proxy twice before fetching from the origin.
+
+  proxy.golang.org sometimes resets a module zip download mid-stream or times
+  out a TLS handshake, and with Go's default GOPROXY only a 404 or 410 falls
+  through to the next entry. "|" falls through on any error. The origin is
+  the last resort: a fetch from it needs git, which the golang images lack,
+  so a proxy error that reaches it is reported as a missing git.
+
+  The second entry is the same proxy with a trailing slash. The go command
+  keeps one repository per proxy entry and module, and remembers a failed
+  .info or .mod fetch for it, so the same proxy spelled the same way twice
+  only retries zips. The go command drops the slash when it builds a URL, so
+  both entries ask the same server.
+  """
+  retryingGoProxy(proxy: String!): String! {
+    let base = proxy.trimSuffix("/")
+    base + "|" + base + "/|direct"
   }
 
   """
@@ -350,6 +721,69 @@ type Gomod {
   built with, rather than a guess at what it might have meant.
   """
   defaultGoVersion: String! { scannerVersion }
+
+  """
+  The image goContainer starts from for a Go version: toolImage for
+  scannerVersion, so a module on it shares the tools' image, and the tag
+  otherwise, so a series is its newest patch.
+  """
+  goImage(version: String!): String! {
+    if (version == scannerVersion) {
+      toolImage
+    } else {
+      "golang:" + version + "-alpine"
+    }
+  }
+
+  """
+  The image this module's tools are built and run in: scannerVersion's Go,
+  named by digest, so a container from it needs no registry lookup and is
+  the same in every session. This is the only definition of that image: go
+  builds gobuild's own tool in it too, so the tools of this workspace and
+  gobuild's share one Go image.
+  """
+  toolImage: String! = "golang:1.27-alpine@sha256:d200d2dd76b03a99b52651fd1325aff7dcd35422c35c01bac56571b0507f3deb"
+
+  """
+  The Go version toolImage holds. Update both together, and the README.
+  """
+  scannerPatchVersion: String! = "1.27.3"
+
+  """
+  The version to ask goContainer for, for a module whose go directive says
+  `directive`.
+
+  The pinned image wherever its patch satisfies the directive, so modules on
+  any patch it covers share one image and one set of caches. A newer patch of
+  its series gets that exact patch's image: images set GOTOOLCHAIN=local, so
+  an older Go refuses the module. Any other series gets its series tag, which
+  is always that series' newest patch.
+  """
+  toolchainVersion(directive: String!): String! {
+    let series = directive.split(".").takeFirst(2).join(".")
+    if (series != scannerVersion) {
+      series
+    } else if (patchOf(directive) > patchOf(scannerPatchVersion)) {
+      directive
+    } else {
+      scannerVersion
+    }
+  }
+
+  let patchOf(version: String!): String! {
+    (version.split(".")[2] ?? "0").padLeft(4)
+  }
+
+  """
+  A Go image of scannerVersion with the version control commands a module's
+  origin may need: Debian's golang image, which has git, Mercurial,
+  Subversion and OpenSSH, pinned by digest. goImage's alpine has none of
+  them, so when GOPROXY falls back to "direct" for a public module, its
+  download finds no git; gobuild then runs that download again here. Only
+  such a download pulls it. The e2e suite checks it has the commands and
+  scannerVersion's Go.
+  """
+  vcsImage: String! = "golang:1.27@sha256:5f1b98fa02fe396ebce2a0227a0e08309e11792915b9dd2e1f71053d7e7e6666"
 
   """
   A Go toolchain container at `version`, with the shared Go caches mounted.
@@ -366,7 +800,7 @@ type Gomod {
     """
     cgo: Boolean! = false,
   ): Container! {
-    let ctr = withGoCaches(container.from("golang:" + version + "-alpine").withoutEntrypoint)
+    let ctr = withGoCaches(container.from(goImage(version)).withoutEntrypoint)
     if (cgo) { ctr.withExec(["apk", "add", "--no-cache", "build-base"]) } else { ctr }
   }
 
@@ -416,7 +850,37 @@ type Gomod {
   pinned to an older Go still gets the tool, and so the build happens once for
   the whole workspace instead of once per module.
   """
-  toolBuilder: Container! { goContainer(scannerVersion) }
+  toolBuilder: Container! { withGoCaches(container.from(toolImage).withoutEntrypoint) }
+
+  """
+  Every Dagger module config file in the workspace, at its workspace path.
+
+  A test that serves a Dagger module needs that module's config, which is not
+  a Go file and so is in no module's source. Read here rather than by each
+  caller, the engine shares the one read between every test check in the
+  workspace instead of making it once per check.
+  """
+  daggerConfigs(ws: Workspace!): Directory! {
+    ws.directory("/", include: ["**/dagger-module.toml", "**/dagger.json"])
+  }
+
+  """
+  The files of configs, such as daggerConfigs gives, that a test of source can
+  read: those in or above a directory source holds a file in. A module the
+  test serves has files there.
+  """
+  configsFor(source: Directory!, configs: Directory!): Directory! {
+    let patterns = includesHelper
+      .withMountedDirectory("/ws", source)
+      .withMountedDirectory("/configs", configs)
+      .withExec(["go-includes", "--configs", "/configs", "--root", "/ws", "--output-dir", "/output"])
+      .file("/output/_configs_.inc")
+      .contents
+      .split("\n")
+      .filter { pattern => pattern != "" }
+    # An empty include list would take every file.
+    if (patterns.length == 0) { directory } else { configs.filter(include: patterns) }
+  }
 
   """
   Go version of the image the source scanner is built and run in, and the
@@ -425,9 +889,11 @@ type Gomod {
   A caller never chooses it. Pinning it here is what makes the scan shared:
   three tools with three different base images still produce one identical
   container, so the engine builds and runs it once. Changing it also moves
-  every module that declares no go directive to that toolchain.
+  every module that declares no go directive to that toolchain. It is the
+  newest Go: the scanner parses every Go file, and an older Go cannot parse
+  a newer one's syntax, such as Go 1.27's generic methods.
   """
-  scannerVersion: String! = "1.26"
+  scannerVersion: String! = "1.27"
 
   """
   Every GOOS/GOARCH pair the pinned toolchain can target, as `go tool dist
@@ -507,7 +973,9 @@ A tool module keeps its own module type, because the type is what its callers
 see and each tool has its own fields and verbs to put on it. That type holds
 one of these and forwards the mechanics to it.
 """
-type GoMod {
+# This type is distinct from Gomod under the beta.26 naming rules: GoMod
+# and Gomod would both be exported as Gomod.
+type Module {
   """
   Workspace-relative path of this module root.
   """
@@ -517,6 +985,71 @@ type GoMod {
   Extra workspace-root include patterns mounted for this module's commands.
   """
   includeExtraFiles: [String!]!
+
+  """
+  This module's Go files, as ownFiles(ws, "*.go") lists them but in no
+  particular order. Set on the modules Gomod.modules returns, which lists them
+  anyway, so a caller walking every module need not ask again; null on a module
+  from at or module.
+  """
+  goFiles: [String!]
+
+  # This module with its Go files set.
+  let withGoFiles(files: [String!]!): Module! {
+    Module(path: path, includeExtraFiles: includeExtraFiles, goFiles: files)
+  }
+
+  # byModule with the own Go files of this module and of each module root below
+  # it added under that root's path, as unsortedOwnFiles lists them, from one
+  # glob.
+  let withOwnGoFilesBelow(ws: Workspace!, byModule: Map[[String!]!]!): Map[[String!]!]! {
+    let roots = nestedRootSet(ws).with(path, true)
+    let owned = ws
+      .glob(subpath("**/*.go"))
+      .filter { file => file.hasSuffix("/") == false }
+      .map { file => file.trimPrefix("/").trimPrefix("./") }
+      .map { file => {{owner: deepestRoot(file, roots), file}} }
+      .filter { pair =>
+        goIgnores(if (pair.owner == ".") { pair.file } else {
+          pair.file.trimPrefix(pair.owner + "/")
+        }) == false
+      }
+    mergeGroups(byModule, grouped(owned))
+  }
+
+  # Files grouped by owner, in their order. The list is halved and the halves'
+  # groups joined, so each file is copied once per level, rather than a group
+  # being copied each time a file is added to it.
+  let grouped(pairs: [{{owner: String!, file: String!}}!]!): Map[[String!]!]! {
+    let none: Map[[String!]!]! = [:]
+    if (pairs.length == 0) {
+      none
+    } else if (pairs.length == 1) {
+      none.with(pairs[0]!.owner, [pairs[0]!.file])
+    } else {
+      let half = pairs.length / 2
+      mergeGroups(grouped(pairs.takeFirst(half)), grouped(pairs.dropFirst(half)))
+    }
+  }
+
+  # a with b's groups added after its own.
+  let mergeGroups(a: Map[[String!]!]!, b: Map[[String!]!]!): Map[[String!]!]! {
+    let none: [String!]! = []
+    b.reduce(a) { groups, owner, files => groups.with(owner, (groups.get(owner) ?? none) + files) }
+  }
+
+  # The deepest root in a set holding a file in this module's tree, or this
+  # module's path when none below it does.
+  let deepestRoot(file: String!, roots: Map[Boolean!]!): String! {
+    file
+      .split("/")
+      .dropLast(1)
+      .reduce({{dir: "", owner: path}}) { state, segment =>
+        let dir = if (state.dir == "") { segment } else { state.dir + "/" + segment }
+        {{dir, owner: if (roots.has(dir)) { dir } else { state.owner }}}
+      }
+      .owner
+  }
 
   """
   A workspace-root path for a module-relative subpath.
@@ -562,8 +1095,12 @@ type GoMod {
   line, and it holds Go files that Go would read.
   """
   isGoModule(ws: Workspace!): Boolean! {
+    declaresModule(ws) and unsortedOwnFiles(ws, "*.go").length > 0
+  }
+
+  # Whether this root's go.mod has a module line.
+  let declaresModule(ws: Workspace!): Boolean! {
     ws.file("/" + subpath("go.mod")).contents.match(`(?m)^[ \t]*module([ \t(]|$)`) != null
-      and ownFiles(ws, "*.go").length > 0
   }
 
   """
@@ -571,15 +1108,37 @@ type GoMod {
   and names starting with "." or "_" are left out, as Go leaves them out.
   """
   ownFiles(ws: Workspace!, glob: String!): [String!]! {
-    let nested = nestedRoots(ws)
-    sorted(
-      ws
-        .glob(subpath("**/" + glob))
-        .filter { file => file.hasSuffix("/") == false }
-        .map { file => file.trimPrefix("/").trimPrefix("./") }
-        .filter { file => nested.any { root => file.hasPrefix(root + "/") } == false }
-        .filter { file => goIgnores(relative(file)) == false },
-    )
+    sorted(unsortedOwnFiles(ws, glob))
+  }
+
+  # ownFiles in no particular order, for callers that only need what it holds.
+  let unsortedOwnFiles(ws: Workspace!, glob: String!): [String!]! {
+    let nested = nestedRootSet(ws)
+    ws
+      .glob(subpath("**/" + glob))
+      .filter { file => file.hasSuffix("/") == false }
+      .map { file => file.trimPrefix("/").trimPrefix("./") }
+      .filter { file => under(file, nested) == false }
+      .filter { file => goIgnores(relative(file)) == false }
+  }
+
+  # nestedRoots as a set, so testing a file against them costs one lookup per
+  # directory above it rather than one comparison per nested module.
+  let nestedRootSet(ws: Workspace!): Map[Boolean!]! {
+    let none: Map[Boolean!]! = [:]
+    nestedRoots(ws).reduce(none) { roots, root => roots.with(root, true) }
+  }
+
+  # Whether a workspace path lies below one of the roots in a set.
+  let under(file: String!, roots: Map[Boolean!]!): Boolean! {
+    file
+      .split("/")
+      .dropLast(1)
+      .reduce({{dir: "", found: false}}) { state, segment =>
+        let dir = if (state.dir == "") { segment } else { state.dir + "/" + segment }
+        {{dir, found: state.found or roots.has(dir)}}
+      }
+      .found
   }
 
   """
@@ -588,8 +1147,37 @@ type GoMod {
   nestedRoots(ws: Workspace!): [String!]! {
     ws
       .findRoots(start: "/" + subpath(""), markers: ["go.mod"])
-      .map { root => gomod.workspaceRootPath(ws, root) }
+      .map { root => rootPath(ws, root) }
       .filter { root => root != path }
+  }
+
+  # Gomod.workspaceRootPath, in process: calling it through gomod is a module
+  # call, with the fixed per-call cost of one, for a few string operations.
+  let rootPath(ws: Workspace!, cwdPath: String!): String! {
+    let segments = cwdPath.split("/").filter { segment => segment != "" and segment != "." }
+    let up = segments.filter { segment => segment == ".." }.length
+    let down = segments.filter { segment => segment != ".." }
+    let resolved = ws.cwd.split("/").filter { segment => segment != "" }.dropLast(up) + down
+
+    if (resolved.length == 0) { "." } else { resolved.join("/") }
+  }
+
+  # Gomod.scan, in process. It builds the same container, so it is the same
+  # cached exec; calling gomod.scan instead would add a module call each time.
+  let scanned(ws: Workspace!, test: Boolean!, generate: Boolean!): Directory! {
+    let testFlags = if (test) { ["--test"] } else { [] }
+    let generateFlags = if (generate) { ["--generate"] } else { [] }
+    # As in Gomod.scanner, the helper builds while the workspace syncs.
+    let parts = {{
+      helper: gomod.includesHelper.sync,
+      source: ws.directory("/", include: gomod.goSourceInclude).sync
+    }}
+    parts
+      .helper
+      .withMountedDirectory("/ws", parts.source)
+      .withWorkdir("/ws")
+      .withExec(["go-includes", "--output-dir", "/output"] + testFlags + generateFlags)
+      .directory("/output")
   }
 
   # A workspace path made relative to this module root.
@@ -604,11 +1192,30 @@ type GoMod {
     }
   }
 
-  # Byte-order sort, as Go's sort.Strings.
+  # Byte-order sort, as Go's sort.Strings: a merge sort, n log n comparisons.
   let sorted(items: [String!]!): [String!]! {
-    let empty: [String!]! = []
-    items.reduce(empty) { acc, item =>
-      acc.takeWhile { x => x <= item } + [item] + acc.dropWhile { x => x <= item }
+    if (items.length < 2) {
+      items
+    } else {
+      let half = items.length / 2
+      mergeSorted(sorted(items.takeFirst(half)), sorted(items.dropFirst(half)))
+    }
+  }
+
+  # Merges two byte-ordered lists into one.
+  let mergeSorted(a: [String!]!, b: [String!]!): [String!]! {
+    let i = 0
+    let j = 0
+    (a + b).map { unused =>
+      if (j == b.length or (i < a.length and a[i]! <= b[j]!)) {
+        let item = a[i]!
+        i += 1
+        item
+      } else {
+        let item = b[j]!
+        j += 1
+        item
+      }
     }
   }
 
@@ -625,10 +1232,10 @@ type GoMod {
   Why this module's inputs could not be worked out, or null when they could.
 
   The scan covers every module in the workspace at once, so a module it cannot
-  read -- an unreadable go.mod, a Go file that will not parse -- records the
-  reason rather than failing the pass: one bad module must not stop every other
-  module's checks. The reason names the file, and anything that asks this
-  module for sources raises it.
+  read -- an unreadable go.mod, a Go file whose imports will not parse --
+  records the reason rather than failing the pass: one bad module must not stop
+  every other module's checks. The reason names the file, and anything that
+  asks this module for sources raises it.
 
   Read it directly when a caller would otherwise have to ask a question about a
   module it is never going to run, such as whether it holds generators.
@@ -638,7 +1245,7 @@ type GoMod {
     test: Boolean! = false,
     generate: Boolean! = false,
   ): String {
-    let failure = gomod.scan(ws, test: test, generate: generate).file(outputStem + ".err").contents.trimSpace
+    let failure = scanned(ws, test, generate).file(outputStem + ".err").contents.trimSpace
     if (failure == "") { null } else { failure }
   }
 
@@ -648,7 +1255,10 @@ type GoMod {
     generate: Boolean!,
     suffix: String!,
   ): [String!]! {
-    let output = gomod.scan(ws, test: test, generate: generate)
+    scanLines(scanned(ws, test, generate), suffix)
+  }
+
+  let scanLines(output: Directory!, suffix: String!): [String!]! {
     let failure = output.file(outputStem + ".err").contents.trimSpace
     if (failure != "") {
       raise failure
@@ -666,8 +1276,8 @@ type GoMod {
   and local go.mod replaces reachable from this module's include graph.
 
   With neither flag, only go:embed directives and local replaces are followed.
-  `test` also follows go:test:include and go:test:container, `generate` also
-  follows go:generate:include and the modules that go:generate `go -C` reaches.
+  `test` also follows go:test:include, `generate` also follows
+  go:generate:include and the modules that go:generate `go -C` reaches.
   """
   includeDiscovered(
     ws: Workspace!,
@@ -678,16 +1288,12 @@ type GoMod {
   }
 
   """
-  Go version this module's go.mod asks for, as a major.minor series, or null
-  when it declares no go directive.
-
-  The series rather than the exact version: a go directive states a minimum,
-  the series tag is always its newest published patch, and a go.mod bumped to a
-  patch that has no image yet would otherwise stop the module being checked.
+  Go version to check this module with, as Gomod.toolchainVersion picks it
+  for the module's go directive, or null when it declares none.
   """
   goVersion(ws: Workspace!): String {
-    let declared = gomod.scan(ws).file(outputStem + ".goversion").contents.trimSpace
-    if (declared == "") { null } else { declared }
+    let declared = scanned(ws, false, false).file(outputStem + ".goversion").contents.trimSpace
+    if (declared == "") { null } else { gomod.toolchainVersion(declared) }
   }
 
   """
@@ -699,18 +1305,6 @@ type GoMod {
   }
 
   """
-  The container a test directory asks for with //go:test:container, or "" when
-  it asks for none. The caller resolves the value against its own workspace.
-  """
-  testContainer(ws: Workspace!, directory: String!): String! {
-    gomod
-      .scan(ws, test: true)
-      .file(stemFor(directory) + ".testcontainer")
-      .contents
-      .trimSpace
-  }
-
-  """
   The container a generate directory asks for with //go:generate:container, or
   "" when it asks for none. `directory` is one of `generateDirectories`.
 
@@ -718,35 +1312,10 @@ type GoMod {
   against its own workspace.
   """
   generateContainer(ws: Workspace!, directory: String!): String! {
-    gomod
-      .scan(ws, generate: true)
-      .file(stemFor(directory) + ".generatecontainer")
-      .contents
-      .trimSpace
-  }
-
-  """
-  Service bindings requested by a generate directory, as name TAB address.
-  """
-  generateDependencies(ws: Workspace!, directory: String!): [String!]! {
-    gomod
-      .scan(ws, generate: true)
-      .file(stemFor(directory) + ".generatedependencies")
-      .contents
-      .split("\n")
-      .filter { line => line != "" }
-  }
-
-  """
-  Service bindings requested by a test package, as name TAB address.
-  """
-  testDependencies(ws: Workspace!, directory: String!): [String!]! {
-    gomod
-      .scan(ws, test: true)
-      .file(stemFor(directory) + ".testdependencies")
-      .contents
-      .split("\n")
-      .filter { line => line != "" }
+    let data = scanned(ws, false, true).file(outputStem + ".generateenv.json").contents
+    let environments = JSON.decode(data) :: [{{directory: String!, container: String!}}!]!
+    let matches = environments.filter { env => env.directory == directory }
+    if (matches.length == 0) { "" } else { matches[0]!.container }
   }
 
   """
@@ -782,6 +1351,8 @@ type GoMod {
       subpath("go.sum"),
       subpath("go.work"),
       subpath("go.work.sum"),
+      subpath("vendor/modules.txt"),
+      subpath("**/default.pgo"),
     ]
   }
 
@@ -810,7 +1381,45 @@ type GoMod {
     generate: Boolean! = false,
     extra: [String!]! = [],
   ): Directory! {
-    ws.directory("/", include: include(ws, test: test, generate: generate, extra: extra))
+    sourceFromScan(ws, scanned(ws, test, generate), extra: extra)
+  }
+
+  """
+  Source from an existing scan with the required test/generate mode.
+  """
+  sourceFromScan(ws: Workspace!, scan: Directory!, extra: [String!]! = []): Directory! {
+    let goSourceInclude = gomod.goSourceInclude
+    let patterns = includeExtraFiles + scanLines(scan, ".inc") + extra
+    # A "!" pattern takes back files the patterns before it selected, which
+    # only one read of the whole list in order does. Any "!" counts: Dagger
+    # cleans a pattern's path before it looks for one, so "./!a.go" is "!a.go".
+    if (patterns.any { p => p.contains("!") }) {
+      ws.directory("/", include: patterns)
+    } else {
+      let covered = patterns.filter { p => coveredByGoSource(goSourceInclude, p) }
+      let rest = patterns.filter { p => coveredByGoSource(goSourceInclude, p) == false }
+      let goSource = ws.directory("/", include: goSourceInclude)
+      # Every pattern goSource was read with is among covered at the workspace
+      # root, so goSource is already that selection.
+      let own = if (goSourceInclude.all { p => covered.contains(p) }) {
+        goSource
+      } else {
+        goSource.filter(include: covered)
+      }
+      if (rest.length == 0) { own } else {
+        own.withDirectory(".", ws.directory("/", include: rest))
+      }
+    }
+  }
+
+  # Whether every path the include pattern p matches is one goSource holds:
+  # p is one of its patterns, or its last element is the last element of one
+  # of its "**/" patterns, which matches that name at any depth.
+  let coveredByGoSource(goSourceInclude: [String!]!, p: String!): Boolean! {
+    goSourceInclude.contains(p) or goSourceInclude.any { g =>
+      let name = g.trimPrefix("**/")
+      g.hasPrefix("**/") and (p == name or p.hasSuffix("/" + name))
+    }
   }
 
   """

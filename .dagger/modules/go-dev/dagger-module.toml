@@ -1,5 +1,5 @@
 name = "go-dev"
-engineVersion = "v1.0.0-beta.15"
+engineVersion = "v1.0.0-beta.22"
 
 [runtime]
   source = "dang"
@@ -7,3 +7,7 @@ engineVersion = "v1.0.0-beta.15"
 [[dependencies]]
   name = "go"
   source = "../../.."
+
+[[dependencies]]
+  name = "golangci-lint"
+  source = "github.com/dagger/golangci-lint@7d9cbaf83a85addefb99346297301eeb321d98c6"

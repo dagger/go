@@ -4,176 +4,33 @@
 package main
 
 import (
-	"context"
-	"errors"
-	"flag"
+	"bytes"
 	"fmt"
 	"go/parser"
+	"go/scanner"
 	"go/token"
-	"io"
 	"os"
 	"path"
+	"runtime/debug"
 	"sort"
 	"strconv"
 	"strings"
 	"unicode"
 
-	"dagger.io/dagger"
-	telemetry "github.com/dagger/otel-go"
 	"golang.org/x/mod/modfile"
 )
 
-var errNotRegularFile = errors.New("not a regular file")
-
 func main() {
-	ctx := telemetry.Init(context.Background(), telemetry.Config{Detect: true})
-	defer telemetry.Close()
-
-	// --all computes includes for every module in one local pass over a mounted
-	// workspace snapshot, with no gateway round-trips.
-	for _, arg := range os.Args[1:] {
-		if arg == "--all" {
-			if err := runAll(os.Args[1:]); err != nil {
-				fmt.Fprintln(os.Stderr, err)
-				os.Exit(1)
-			}
-			return
-		}
-	}
-
-	targetModule, testDirs, outputPath, err := newTargetModuleFromArgs(ctx, os.Args[1:])
-	if err != nil {
+	// A scan allocates quickly and exits within a fraction of a second, so at
+	// the default GOGC of 100 the collector runs many times for nothing it
+	// needs to keep memory low. With the standard library inlined, 400 makes a
+	// scan of dagger/dagger's tree about 15% faster (109 to 93 ms) for about
+	// 45 MB more peak memory.
+	debug.SetGCPercent(400)
+	if err := runAll(os.Args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
-	out, err := os.Create(outputPath)
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-	if testDirs {
-		err = targetModule.printTestDirectories(ctx, out)
-	} else {
-		err = targetModule.printIncludes(ctx, out)
-	}
-	if err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		_ = out.Close()
-		os.Exit(1)
-	}
-	if err := out.Close(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
-	}
-}
-
-// newTargetModuleFromArgs parses CLI flags and resolves the requested module.
-func newTargetModuleFromArgs(ctx context.Context, cliArgs []string) (*targetModule, bool, string, error) {
-	flags := flag.NewFlagSet("go-includes", flag.ExitOnError)
-	flags.Usage = func() {
-		fmt.Fprintln(os.Stderr, "usage: go-includes --output PATH [--test] [--generate] [--test-dirs] [/DIR]")
-		flags.PrintDefaults()
-	}
-	test := flags.Bool("test", false, "also follow //go:test:include, //go:test:container and service dependency directives")
-	generate := flags.Bool("generate", false, "also follow //go:generate:include, container and service dependency directives and go:generate go -C modules")
-	testDirs := flags.Bool("test-dirs", false, "print directories containing Go tests")
-	output := flags.String("output", "", "file to write results to (one entry per line)")
-	if err := flags.Parse(cliArgs); err != nil {
-		return nil, false, "", err
-	}
-	if *output == "" {
-		return nil, false, "", fmt.Errorf("--output is required")
-	}
-	if flags.NArg() > 1 {
-		return nil, false, "", fmt.Errorf("unexpected arguments: %s", strings.Join(flags.Args(), " "))
-	}
-	modulePath := "/"
-	if flags.NArg() == 1 {
-		modulePath = flags.Arg(0)
-		if !strings.HasPrefix(modulePath, "/") {
-			return nil, false, "", fmt.Errorf("workspace path must be absolute: %s", modulePath)
-		}
-	}
-	ws, err := newWorkspace(ctx)
-	if err != nil {
-		return nil, false, "", err
-	}
-	moduleRoot, ok := ws.containingModuleDir(modulePath)
-	if !ok {
-		return nil, false, "", fmt.Errorf("no go.mod found containing path: %s", modulePath)
-	}
-	module, err := newTargetModule(ws, moduleRoot, *test, *generate)
-	if err != nil {
-		return nil, false, "", err
-	}
-	return module, *testDirs, *output, nil
-}
-
-// newTargetModule builds one target module with shared workspace and modes.
-func newTargetModule(ws *workspace, moduleRoot string, test, generate bool) (*targetModule, error) {
-	if !ws.moduleSet[moduleRoot] {
-		return nil, fmt.Errorf("no go.mod found for module root: %s", moduleRoot)
-	}
-	return &targetModule{
-		workspace:  ws,
-		moduleRoot: moduleRoot,
-		test:       test,
-		generate:   generate,
-	}, nil
-}
-
-// workspace wraps a Dagger workspace with indexes shared by include targets.
-type workspace struct {
-	*dagger.Workspace
-
-	moduleRoots []string
-	moduleSet   map[string]bool
-}
-
-// newWorkspace loads the current Dagger workspace and indexes its Go modules.
-func newWorkspace(ctx context.Context) (*workspace, error) {
-	dagWS, err := currentWorkspace(ctx)
-	if err != nil {
-		return nil, err
-	}
-	ws := &workspace{Workspace: dagWS}
-	if err := ws.indexModules(ctx); err != nil {
-		return nil, err
-	}
-	return ws, nil
-}
-
-// directory returns a workspace-root directory filtered by include globs.
-func (w *workspace) directory(include, exclude []string) *dagger.Directory {
-	return w.Directory("/", dagger.WorkspaceDirectoryOpts{
-		Include: append([]string(nil), include...),
-		Exclude: append([]string(nil), exclude...),
-	})
-}
-
-// indexModules records every module root, plus a set for ancestor lookups.
-func (w *workspace) indexModules(ctx context.Context) error {
-	goMods, err := w.directory([]string{"**/go.mod"}, nil).Glob(ctx, "**/go.mod")
-	if err != nil {
-		return err
-	}
-	sort.Strings(goMods)
-	w.moduleRoots = make([]string, 0, len(goMods))
-	w.moduleSet = map[string]bool{}
-	for _, goModPath := range goMods {
-		moduleRoot := strings.TrimSuffix(goModPath, "/go.mod")
-		if goModPath == "go.mod" {
-			moduleRoot = "."
-		}
-		w.moduleRoots = append(w.moduleRoots, moduleRoot)
-		w.moduleSet[moduleRoot] = true
-	}
-	return nil
-}
-
-// containingModuleDir finds the nearest ancestor module root for a workspace path.
-func (w *workspace) containingModuleDir(dir string) (string, bool) {
-	return containingModuleDir(w.moduleSet, dir)
 }
 
 // containingModuleDir finds the nearest ancestor module root in moduleSet.
@@ -190,150 +47,6 @@ func containingModuleDir(moduleSet map[string]bool, dir string) (string, bool) {
 	}
 }
 
-// nestedModuleExcludes returns globs that keep a scan within one module.
-func (w *workspace) nestedModuleExcludes(moduleRoot string) []string {
-	var excludes []string
-	for _, nestedRoot := range w.moduleRoots {
-		if moduleRoot == "." {
-			if nestedRoot != "." {
-				excludes = append(excludes, nestedRoot+"/**")
-			}
-			continue
-		}
-		if nestedRoot != moduleRoot && strings.HasPrefix(nestedRoot, strings.TrimSuffix(moduleRoot, "/")+"/") {
-			excludes = append(excludes, nestedRoot+"/**")
-		}
-	}
-	sort.Strings(excludes)
-	return excludes
-}
-
-// targetModule is one module root and operation-specific include behavior.
-type targetModule struct {
-	workspace  *workspace
-	moduleRoot string
-	test       bool
-	generate   bool
-}
-
-// subpath resolves a path under this module root.
-func (t targetModule) subpath(subpath string) string {
-	return path.Join(t.moduleRoot, subpath)
-}
-
-// includes traverses module roots discovered from replaces and generate workdirs.
-func (t targetModule) includes(ctx context.Context) ([]string, error) {
-	// Walk the initial module plus module roots discovered from replaces and directives.
-	queued := map[string]bool{t.moduleRoot: true}
-	queue := []*targetModule{&t}
-	var includes []string
-
-	for len(queue) > 0 {
-		module := queue[0]
-		queue = queue[1:]
-
-		directIncludes, err := module.directIncludes(ctx)
-		if err != nil {
-			return nil, err
-		}
-		includes = append(includes, directIncludes...)
-
-		generateModules, err := module.modulesFromGoGenerateGoDashC(ctx)
-		if err != nil {
-			return nil, err
-		}
-		replaceModules, err := module.modulesFromGoModLocalReplace(ctx)
-		if err != nil {
-			return nil, err
-		}
-
-		// Local replaces and go:generate -C targets join the same module queue.
-		for _, nextModule := range append(replaceModules, generateModules...) {
-			if !queued[nextModule.moduleRoot] {
-				queued[nextModule.moduleRoot] = true
-				queue = append(queue, nextModule)
-			}
-		}
-	}
-	// Preserve first-seen order while removing duplicate patterns.
-	deduped := make([]string, 0, len(includes))
-	seen := map[string]bool{}
-	for _, include := range includes {
-		if seen[include] {
-			continue
-		}
-		seen[include] = true
-		deduped = append(deduped, include)
-	}
-	return deduped, nil
-}
-
-// directIncludes returns all non-recursive include patterns for this module.
-func (t targetModule) directIncludes(ctx context.Context) ([]string, error) {
-	includes := t.includeBase()
-
-	directives, err := t.goDirectives(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	for _, directive := range directives {
-		switch {
-		case directive.isEmbed():
-		case t.generate && directive.isGenerateInclude():
-		case t.test && directive.isTestInclude():
-		default:
-			continue
-		}
-		patterns, err := directive.includePatterns()
-		if err != nil {
-			return nil, err
-		}
-		includes = append(includes, patterns...)
-	}
-
-	return includes, nil
-}
-
-// printIncludes writes the target include patterns, one per line.
-func (t targetModule) printIncludes(ctx context.Context, w io.Writer) error {
-	includes, err := t.includes(ctx)
-	if err != nil {
-		return err
-	}
-	for _, include := range includes {
-		if _, err := fmt.Fprintln(w, include); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// printTestDirectories writes directories containing Go tests, one per line.
-func (t targetModule) printTestDirectories(ctx context.Context, w io.Writer) error {
-	dirs, err := t.testDirectories(ctx)
-	if err != nil {
-		return err
-	}
-	for _, dir := range dirs {
-		if _, err := fmt.Fprintln(w, dir); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// testDirectories returns module directories containing at least one *_test.go file.
-func (t targetModule) testDirectories(ctx context.Context) ([]string, error) {
-	excludes := t.workspace.nestedModuleExcludes(t.moduleRoot)
-	dir := t.workspace.directory([]string{t.subpath("**/*_test.go")}, excludes)
-	testFiles, err := dir.Glob(ctx, "**/*_test.go")
-	if err != nil {
-		return nil, err
-	}
-	return testDirectoriesFromFiles(testFiles), nil
-}
-
 func testDirectoriesFromFiles(testFiles []string) []string {
 	dirs := make([]string, 0, len(testFiles))
 	seen := map[string]bool{}
@@ -347,24 +60,6 @@ func testDirectoriesFromFiles(testFiles []string) []string {
 	}
 	sort.Strings(dirs)
 	return dirs
-}
-
-// readRegularFile reads a file from a Dagger directory and reports directories distinctly.
-func readRegularFile(ctx context.Context, dir *dagger.Directory, filePath string) ([]byte, error) {
-	contents, err := dir.File(filePath).Contents(ctx)
-	if err != nil {
-		fileType, statErr := dir.Stat(filePath).FileType(ctx)
-		if statErr == nil && fileType == dagger.FileTypeDirectory {
-			return nil, errNotRegularFile
-		}
-		return nil, err
-	}
-	return []byte(contents), nil
-}
-
-// includeBase returns the static Go source patterns for this module root.
-func (t targetModule) includeBase() []string {
-	return includeBasePatterns(t.moduleRoot)
 }
 
 // includeBasePatterns returns the static Go source patterns for a module root.
@@ -390,67 +85,17 @@ func includeBasePatterns(moduleRoot string) []string {
 		"**/go.sum",
 		"go.work",
 		"go.work.sum",
+		// A vendor directory puts the go command in vendor mode, which reads
+		// this to check the vendored modules against go.mod.
+		"vendor/modules.txt",
+		// go build uses a main package's default.pgo for profile-guided
+		// optimization, unless a -pgo flag says otherwise.
+		"**/default.pgo",
 	}
 	for i, pattern := range patterns {
 		patterns[i] = path.Join(moduleRoot, pattern)
 	}
 	return patterns
-}
-
-// modulesFromGoGenerateGoDashC resolves go:generate go -C targets to modules.
-func (t targetModule) modulesFromGoGenerateGoDashC(ctx context.Context) ([]*targetModule, error) {
-	if !t.generate {
-		return nil, nil
-	}
-	directives, err := t.goDirectives(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	var moduleRoots []string
-	for _, directive := range directives {
-		workdir, ok, err := directive.generateGoDashC()
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			continue
-		}
-		moduleRoot, ok := t.workspace.containingModuleDir(path.Join(directive.dir(), workdir))
-		if !ok {
-			return nil, fmt.Errorf("%s: no Go module found for go -C directory: %s", directive.position, workdir)
-		}
-		moduleRoots = append(moduleRoots, moduleRoot)
-	}
-	return t.targetModules(moduleRoots)
-}
-
-// modulesFromGoModLocalReplace resolves local go.mod replace targets to modules.
-func (t targetModule) modulesFromGoModLocalReplace(ctx context.Context) ([]*targetModule, error) {
-	goModPath := t.subpath("go.mod")
-	dir := t.workspace.directory([]string{goModPath}, nil)
-	data, err := readRegularFile(ctx, dir, goModPath)
-	if err != nil {
-		return nil, err
-	}
-	goMod, err := parseGoMod(goModPath, data)
-	if err != nil {
-		return nil, err
-	}
-
-	var moduleRoots []string
-	for _, replace := range goMod.Replace {
-		if !isLocalReplace(replace) {
-			continue
-		}
-		target := strings.TrimSuffix(replace.New.Path, "/")
-		moduleRoot, ok := t.workspace.containingModuleDir(path.Join(path.Dir(goModPath), target))
-		if !ok {
-			return nil, fmt.Errorf("%s: no Go module found for local replace target: %s", replacePosition(goModPath, replace), replace.New.Path)
-		}
-		moduleRoots = append(moduleRoots, moduleRoot)
-	}
-	return t.targetModules(moduleRoots)
 }
 
 func isLocalReplace(replace *modfile.Replace) bool {
@@ -487,69 +132,116 @@ func replacePosition(goModPath string, replace *modfile.Replace) string {
 	return fmt.Sprintf("%s:%d", goModPath, replace.Syntax.Start.Line)
 }
 
-// targetModules resolves module roots using this module's workspace and modes.
-func (t targetModule) targetModules(moduleRoots []string) ([]*targetModule, error) {
-	modules := make([]*targetModule, 0, len(moduleRoots))
-	for _, moduleRoot := range moduleRoots {
-		module, err := newTargetModule(t.workspace, moduleRoot, t.test, t.generate)
-		if err != nil {
-			return nil, err
-		}
-		modules = append(modules, module)
-	}
-	return modules, nil
-}
-
-// goDirectives returns parsed Go comment directives for one module.
-func (t targetModule) goDirectives(ctx context.Context) ([]goDirective, error) {
-	excludes := t.workspace.nestedModuleExcludes(t.moduleRoot)
-	dir := t.workspace.directory([]string{t.subpath("**/*.go")}, excludes)
-	goFiles, err := dir.Glob(ctx, "**/*.go")
-	if err != nil {
-		return nil, err
-	}
-	sort.Strings(goFiles)
-
-	var directives []goDirective
-	for _, filePath := range goFiles {
-		data, err := readRegularFile(ctx, dir, filePath)
-		if errors.Is(err, errNotRegularFile) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		fileDirectives, err := goDirectivesInFile(filePath, data)
-		if err != nil {
-			return nil, err
-		}
-		directives = append(directives, fileDirectives...)
-	}
-	return directives, nil
-}
-
-// goDirectivesInFile extracts Go comment directives from one parsed Go file.
+// goDirectivesInFile extracts Go comment directives from one Go file. It
+// reads the file as go/build does: parsed only up to the end of its imports,
+// so a syntax error after them is the compiler's to report.
 func goDirectivesInFile(filePath string, data []byte) ([]goDirective, error) {
-	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, filePath, data, parser.ParseComments)
-	if err != nil {
+	if _, err := parser.ParseFile(token.NewFileSet(), filePath, data, parser.ImportsOnly|parser.SkipObjectResolution); err != nil {
 		return nil, err
 	}
+	return directivesIn(filePath, data), nil
+}
 
+// directivesIn returns the supported directive comments of a Go file, in
+// source order, at the positions a parse gives them.
+//
+// It finds the comments without a parse, skipping strings, raw strings and
+// runes as go/build does when it looks for go:embed lines: a full parse cost
+// the scan most of its time. A //line or /*line comment moves the positions
+// after it, so a file that may hold one is scanned by go/scanner, which
+// applies them.
+func directivesIn(filePath string, src []byte) []goDirective {
+	if bytes.Contains(src, []byte("//line ")) || bytes.Contains(src, []byte("/*line ")) {
+		return scannedDirectives(filePath, src)
+	}
 	var directives []goDirective
-	for _, group := range file.Comments {
-		for _, comment := range group.List {
-			directive := goDirective{
-				filePath: filePath,
-				position: fset.Position(comment.Slash).String(),
-				comment:  comment.Text,
-			}
-			if directive.isEmbed() || directive.isTestInclude() || directive.isTestContainer() || directive.isGenerateInclude() || directive.hasName("go:generate:container") || directive.isGenerate() || directive.isDependency() {
+	var lines *token.File
+	lineComments(src, func(start, end int) {
+		text := src[start:end]
+		// The scanner drops a comment's carriage returns.
+		if bytes.IndexByte(text, '\r') >= 0 {
+			text = bytes.ReplaceAll(text, []byte("\r"), nil)
+		}
+		if !bytes.HasPrefix(text, []byte("//go:")) {
+			return
+		}
+		if lines == nil {
+			lines = token.NewFileSet().AddFile(filePath, -1, len(src))
+			lines.SetLinesForContent(src)
+		}
+		if directive, ok := supportedDirective(filePath, lines.Position(lines.Pos(start)), string(text)); ok {
+			directives = append(directives, directive)
+		}
+	})
+	return directives
+}
+
+// scannedDirectives is directivesIn for a file that may hold line directives.
+func scannedDirectives(filePath string, src []byte) []goDirective {
+	fset := token.NewFileSet()
+	var s scanner.Scanner
+	s.Init(fset.AddFile(filePath, -1, len(src)), src, nil, scanner.ScanComments)
+	var directives []goDirective
+	for {
+		pos, tok, lit := s.Scan()
+		if tok == token.EOF {
+			return directives
+		}
+		if tok == token.COMMENT {
+			if directive, ok := supportedDirective(filePath, fset.Position(pos), lit); ok {
 				directives = append(directives, directive)
 			}
 		}
 	}
-	return directives, nil
+}
+
+func supportedDirective(filePath string, position token.Position, comment string) (goDirective, bool) {
+	directive := goDirective{
+		filePath: filePath,
+		position: position.String(),
+		comment:  comment,
+	}
+	_, _, ok := directive.line()
+	return directive, ok
+}
+
+// lineComments calls yield with the offsets of each // comment in src, from
+// its first slash to the end of its line. Strings, raw strings, runes and
+// /* comments are skipped, so a // inside one is not a comment.
+func lineComments(src []byte, yield func(start, end int)) {
+	for i := 0; i < len(src); i++ {
+		switch src[i] {
+		case '"', '\'':
+			quote := src[i]
+			for i++; i < len(src) && src[i] != quote && src[i] != '\n'; i++ {
+				if src[i] == '\\' {
+					i++
+				}
+			}
+		case '`':
+			for i++; i < len(src) && src[i] != '`'; i++ {
+			}
+		case '/':
+			if i+1 == len(src) {
+				return
+			}
+			switch src[i+1] {
+			case '/':
+				end := bytes.IndexByte(src[i:], '\n')
+				if end < 0 {
+					end = len(src) - i
+				}
+				yield(i, i+end)
+				i += end
+			case '*':
+				end := bytes.Index(src[i+2:], []byte("*/"))
+				if end < 0 {
+					return
+				}
+				i += 2 + end + 1
+			}
+		}
+	}
 }
 
 // goDirective is one supported Go line directive comment.
@@ -576,16 +268,6 @@ func (d goDirective) isEmbed() bool {
 // isTestInclude reports whether the directive is //go:test:include.
 func (d goDirective) isTestInclude() bool {
 	return d.hasName("go:test:include")
-}
-
-// isTestContainer reports whether the directive is //go:test:container.
-func (d goDirective) isTestContainer() bool {
-	return d.hasName("go:test:container")
-}
-
-// isDependency reports whether this is a service dependency directive.
-func (d goDirective) isDependency() bool {
-	return d.hasName("go:generate:dependency") || d.hasName("go:test:dependency")
 }
 
 // isGenerateInclude reports whether the directive is //go:generate:include.
@@ -685,10 +367,13 @@ func (d goDirective) line() (string, string, bool) {
 		nameEnd = len(line)
 	}
 	name := line[:nameEnd]
-	if name != "go:embed" && name != "go:test:include" && name != "go:test:container" && name != "go:generate:include" && name != "go:generate:container" && name != "go:generate" && name != "go:generate:dependency" && name != "go:test:dependency" {
-		return "", "", false
+	switch name {
+	case "go:embed", "go:generate",
+		"go:test:include", "go:test:container", "go:test:dependency",
+		"go:generate:include", "go:generate:container", "go:generate:dependency":
+		return name, line[nameEnd:], true
 	}
-	return name, line[nameEnd:], true
+	return "", "", false
 }
 
 // generateGoDashC recognizes go generate commands that change directory with -C.

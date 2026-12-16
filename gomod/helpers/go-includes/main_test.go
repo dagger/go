@@ -1,11 +1,16 @@
 package main
 
 import (
+	"go/parser"
+	"go/token"
+	"io/fs"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"golang.org/x/mod/modfile"
@@ -81,14 +86,13 @@ var embedded embed.FS
 }
 
 func TestIncludeHelpers(t *testing.T) {
-	ws := &workspace{moduleSet: map[string]bool{
+	moduleSet := map[string]bool{
 		".":       true,
 		"pkg/mod": true,
-	}}
-	if got, ok := ws.containingModuleDir("pkg/mod/subdir"); !ok || got != "pkg/mod" {
-		t.Fatalf("workspace.containingModuleDir got %q, %v", got, ok)
 	}
-
+	if got, ok := containingModuleDir(moduleSet, "pkg/mod/subdir"); !ok || got != "pkg/mod" {
+		t.Fatalf("containingModuleDir got %q, %v", got, ok)
+	}
 }
 
 func TestIsLocalReplace(t *testing.T) {
@@ -122,7 +126,7 @@ func TestIsLocalReplace(t *testing.T) {
 }
 
 func TestIncludeBasePreservesNestedModuleBoundaries(t *testing.T) {
-	got := (targetModule{moduleRoot: "pkg"}).includeBase()
+	got := includeBasePatterns("pkg")
 	want := []string{
 		"pkg/**/*.go",
 		"pkg/**/*.c",
@@ -142,9 +146,11 @@ func TestIncludeBasePreservesNestedModuleBoundaries(t *testing.T) {
 		"pkg/**/go.sum",
 		"pkg/go.work",
 		"pkg/go.work.sum",
+		"pkg/vendor/modules.txt",
+		"pkg/**/default.pgo",
 	}
 	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("includeBase mismatch:\n got: %#v\nwant: %#v", got, want)
+		t.Fatalf("includeBasePatterns mismatch:\n got: %#v\nwant: %#v", got, want)
 	}
 }
 
@@ -190,16 +196,6 @@ func TestInvalidQuotedDirectiveArg(t *testing.T) {
 	}
 }
 
-func TestRelativeCLIPathRejected(t *testing.T) {
-	_, _, _, err := newTargetModuleFromArgs(t.Context(), []string{"--output", "/tmp/out", "relative/module"})
-	if err == nil {
-		t.Fatal("expected error")
-	}
-	if !strings.Contains(err.Error(), "workspace path must be absolute: relative/module") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestNonDirectiveCommentsAreIgnored(t *testing.T) {
 	tests := []string{
 		"// go:embed assets",
@@ -227,6 +223,101 @@ func TestNonDirectiveCommentsAreIgnored(t *testing.T) {
 		if len(got) != 0 || isGenerateGoDashC {
 			t.Fatalf("%q: got includes %#v", test, got)
 		}
+	}
+}
+
+// The directives found without a parse are the ones a full parse finds, at
+// the same positions, wherever a // sits in or next to strings, runes and
+// other comments.
+func TestDirectivesMatchParse(t *testing.T) {
+	for name, src := range map[string]string{
+		"string":       "package x\n\nvar s = \"//go:embed a\" //go:embed b\n",
+		"escapes":      "package x\n\nvar s, r = \"\\\"//go:embed a\\\\\", '\\''//go:embed b\nvar q = '\"' //go:embed c\n",
+		"raw":          "package x\n\nvar s = `\n//go:embed a\n` //go:embed b\n",
+		"block":        "package x\n\n/*\n//go:embed a\n*/ //go:embed b\n/*/ //go:embed c */\n",
+		"slashes":      "package x\n\nvar d = 1 / 2 //go:embed a\nvar e = 1 /* x *//2\n//go:generate go run .\n",
+		"crlf":         "package x\r\n\r\nimport \"embed\"\r\n\r\n//go:embed a\r\nvar f embed.FS\r\n//go:generate\r\n",
+		"line":         "package x\n\n//line other.go:10\n//go:embed a\nvar f string\n/*line more.go:20:5*/ //go:embed b\n",
+		"trailing":     "package x\n\nfunc F() {\n\tF() //go:generate go run .\n}\n//go:embed",
+		"header":       "//go:build linux\n\n// Package x.\n//go:generate go run ./gen\npackage x\n\nimport \"embed\" //go:embed a\n",
+		"no directive": "package x\n\n// go:embed a\n//go:embedded b\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			n, parsed := checkDirectivesMatchParse(t, name+".go", []byte(src))
+			if !parsed || (n == 0) != (name == "no directive") {
+				t.Fatalf("parsed: %v, directives: %d", parsed, n)
+			}
+		})
+	}
+}
+
+// The same over every Go file of the toolchain's own source that parses.
+func TestDirectivesMatchParseInGoroot(t *testing.T) {
+	out, err := exec.Command("go", "env", "GOROOT").Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(strings.TrimSpace(string(out)), "src")
+	var files []string
+	err = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err == nil && d.Type().IsRegular() && strings.HasSuffix(p, ".go") {
+			files = append(files, p)
+		}
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var directives atomic.Int64
+	forEach(len(files), func(i int) {
+		data, err := os.ReadFile(files[i])
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		n, _ := checkDirectivesMatchParse(t, files[i], data)
+		directives.Add(int64(n))
+	})
+	if len(files) < 1000 || directives.Load() < 100 {
+		t.Fatalf("checked %d files holding %d directives: too few to show anything", len(files), directives.Load())
+	}
+}
+
+// checkDirectivesMatchParse compares the directives directivesIn finds in a
+// file with those its full parse holds. It returns how many there are, and
+// whether the file parses at all; one that doesn't is not compared.
+func checkDirectivesMatchParse(t *testing.T, filePath string, data []byte) (int, bool) {
+	t.Helper()
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, filePath, data, parser.ParseComments|parser.SkipObjectResolution)
+	if err != nil {
+		return 0, false
+	}
+	var want []goDirective
+	for _, group := range file.Comments {
+		for _, comment := range group.List {
+			if directive, ok := supportedDirective(filePath, fset.Position(comment.Slash), comment.Text); ok {
+				want = append(want, directive)
+			}
+		}
+	}
+	got := directivesIn(filePath, data)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("%s: directives\n got: %#v\nwant: %#v", filePath, got, want)
+	}
+	return len(want), true
+}
+
+// A file whose body does not parse is the compiler's to report, as with go
+// build: the scan reads it up to its imports, and its directives still count.
+func TestBodySyntaxErrorIsNoScanFailure(t *testing.T) {
+	data := []byte("package x\n\nimport \"embed\"\n\n//go:embed a.txt\nvar f embed.FS\n\nfunc {{{\n")
+	includes, _, err := scanGoFileDirectives("x/x.go", data, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(includes, []string{"x/a.txt"}) {
+		t.Fatalf("includes: %#v", includes)
 	}
 }
 
@@ -345,6 +436,32 @@ func TestUnresolvableReplaceNamesDeclaringLine(t *testing.T) {
 	}
 }
 
+// go build reads a local replace's target only for a module the build needs.
+// A replace of a module go.mod doesn't list, with nothing else needing it, is
+// unused, and go build doesn't look for its target. The scan must not fail on
+// it either, or a module that builds with go build doesn't build here.
+func TestUnusedReplaceOfAbsentTargetIsIgnored(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"app/go.mod": "module example.com/app\n\n" +
+			"go 1.25\n\n" +
+			"replace example.com/unused => ../nowhere\n",
+		"app/app.go": "package app\n",
+	})
+	index, err := indexLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	includes, err := index.includesFor("app", false, false)
+	if err != nil {
+		t.Fatalf("an unused local replace failed the scan: %v", err)
+	}
+	for _, include := range includes {
+		if strings.Contains(include, "nowhere") {
+			t.Fatalf("an unused replace's target is included: %q", includes)
+		}
+	}
+}
+
 // One module the scan cannot read must not cost every other module its slice
 // of the scan: the whole workspace shares one pass.
 func TestScanRecordsFailurePerModuleAndCarriesOn(t *testing.T) {
@@ -355,10 +472,10 @@ func TestScanRecordsFailurePerModuleAndCarriesOn(t *testing.T) {
 		"good/g.go":          "package good\n",
 		"good/g_test.go":     "package good\n",
 		"unparseable/go.mod": "module example.com/unparseable\n\ngo 1.25\n",
-		"unparseable/u.go":   "package unparseable\n\nfunc {{{\n",
+		"unparseable/u.go":   "package unparseable\n\nimport {{{\n",
 	})
 	output := t.TempDir()
-	if err := runAll([]string{"--all", "--root", root, "--output-dir", output}); err != nil {
+	if err := runAll([]string{"--root", root, "--output-dir", output}); err != nil {
 		t.Fatalf("one bad module failed the whole scan: %v", err)
 	}
 
@@ -448,7 +565,7 @@ func TestScanListsOnlyRealGoModules(t *testing.T) {
 
 	// The list is written out for the module layer to filter discovery by.
 	output := t.TempDir()
-	if err := runAll([]string{"--all", "--root", root, "--output-dir", output}); err != nil {
+	if err := runAll([]string{"--root", root, "--output-dir", output}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(output, "_modules_"))
@@ -461,8 +578,7 @@ func TestScanListsOnlyRealGoModules(t *testing.T) {
 }
 
 // The Go version a module's commands run under comes from its own go directive,
-// truncated to the minor series: a directive is a minimum, and the series tag
-// is always its newest published patch.
+// as written: the caller decides which image satisfies it.
 func TestModuleGoVersion(t *testing.T) {
 	root := writeTree(t, map[string]string{
 		"minor/go.mod": "module example.com/minor\n\ngo 1.25\n",
@@ -481,8 +597,8 @@ func TestModuleGoVersion(t *testing.T) {
 	}
 	for module, want := range map[string]string{
 		"minor":     "1.25",
-		"patch":     "1.26",
-		"toolchain": "1.26",
+		"patch":     "1.26.1",
+		"toolchain": "1.26.0",
 		"none":      "",
 	} {
 		if got := index.goVersion(module); got != want {
@@ -491,16 +607,130 @@ func TestModuleGoVersion(t *testing.T) {
 	}
 
 	output := t.TempDir()
-	if err := runAll([]string{"--all", "--root", root, "--output-dir", output}); err != nil {
+	if err := runAll([]string{"--root", root, "--output-dir", output}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Join(output, "patch.goversion"))
-	if err != nil || string(data) != "1.26" {
+	if err != nil || string(data) != "1.26.1" {
 		t.Fatalf("patch.goversion: %q, %v", data, err)
 	}
 	// A module that declares none records nothing, so the caller supplies its
 	// own fallback rather than being handed a guess.
 	if data, err := os.ReadFile(filepath.Join(output, "none.goversion")); err != nil || string(data) != "" {
 		t.Fatalf("none.goversion: %q, %v", data, err)
+	}
+}
+
+// The go command opens every Go file of a package it loads, a symlink's target
+// included, so a module's source needs what its Go files that are symlinks
+// lead to: etcd's client/v3 examples are links into its tests module, which
+// no replace reaches. A target the module's own patterns match, a Go file in
+// its tree or a replaced module's, adds nothing. A link that is in a module
+// no replace reaches adds nothing to the others, and one that leads out of the
+// workspace, or to an absolute path, adds nothing at all. A pattern matches one
+// path as written.
+func TestIncludesFollowSymlinks(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"app/go.mod":                     "module example.com/app\n\ngo 1.25\n\nrequire example.com/lib v0.0.0\n\nreplace example.com/lib => ../lib\n",
+		"app/app.go":                     "package app\n",
+		"app/sub/real_test.go":           "package app\n",
+		"lib/go.mod":                     "module example.com/lib\n\ngo 1.25\n",
+		"lib/lib.go":                     "package lib\n",
+		"other/go.mod":                   "module example.com/other\n\ngo 1.25\n",
+		"other/other.go":                 "package other\n",
+		"tests/go.mod":                   "module example.com/tests\n\ngo 1.25\n",
+		"tests/examples/example_test.go": "package app_test\n",
+		"tests/chain.go":                 "package app\n",
+		"tests/lib_link.go":              "package lib\n",
+		"tests/x.go":                     "package other\n",
+		"tests/ex[1]/brk_test.go":        "package app_test\n",
+		"mid/placeholder":                "",
+		"ext/abs.go":                     "package ext\n",
+	})
+	// Out of the workspace: a file beside its root.
+	if err := os.WriteFile(filepath.Join(filepath.Dir(root), "out.go"), []byte("package out\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		// A test link to another module's file.
+		"app/example_test.go": "../tests/examples/example_test.go",
+		// A chain, through a link that is in no module.
+		"app/chain.go": "../mid/hop.go",
+		"mid/hop.go":   "../tests/chain.go",
+		// A target in the module's tree, which its patterns match.
+		"app/inside_test.go": "sub/real_test.go",
+		// A name a pattern reads specially.
+		"app/brk_test.go": "../tests/ex[1]/brk_test.go",
+		// A link in a module the app replaces.
+		"lib/link.go": "../tests/lib_link.go",
+		// A link in a module no replace reaches from app.
+		"other/x.go": "../tests/x.go",
+		// Out of the workspace, and absolute.
+		"app/out.go": "../../out.go",
+		"app/abs.go": filepath.Join(root, "ext", "abs.go"),
+	} {
+		if err := os.Symlink(target, filepath.Join(root, filepath.FromSlash(link))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	index, err := indexLocal(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A module's patterns are its base patterns, then those of the modules it
+	// replaces, then the files its links lead to.
+	includes := func(module string, replaced ...string) (base, links []string) {
+		t.Helper()
+		got, err := index.includesFor(module, false, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := len(includeBasePatterns(module))
+		for _, r := range replaced {
+			n += len(includeBasePatterns(r))
+		}
+		return got[:n], got[n:]
+	}
+	base, links := includes("app", "lib")
+	if want := append(includeBasePatterns("app"), includeBasePatterns("lib")...); !reflect.DeepEqual(base, want) {
+		t.Errorf("app's base patterns:\n got: %q\nwant: %q", base, want)
+	}
+	// In the order of the links' paths: brk_test.go, chain.go, example_test.go,
+	// then lib's.
+	want := []string{
+		`tests/ex\[1\]/brk_test.go`,
+		"mid/hop.go",
+		"tests/chain.go",
+		"tests/examples/example_test.go",
+		"tests/lib_link.go",
+	}
+	if !reflect.DeepEqual(links, want) {
+		t.Errorf("app's link patterns:\n got: %q\nwant: %q", links, want)
+	}
+	if _, links := includes("other"); !reflect.DeepEqual(links, []string{"tests/x.go"}) {
+		t.Errorf("other's link patterns: %q", links)
+	}
+	if _, links := includes("lib"); !reflect.DeepEqual(links, []string{"tests/lib_link.go"}) {
+		t.Errorf("lib's link patterns: %q", links)
+	}
+	if _, links := includes("tests"); len(links) != 0 {
+		t.Errorf("tests holds no link, but its link patterns are %q", links)
+	}
+}
+
+func TestLiteralPattern(t *testing.T) {
+	for in, want := range map[string]string{
+		"a/b.go":     "a/b.go",
+		"a/[1].go":   `a/\[1\].go`,
+		"a/x*?.go":   `a/x\*\?.go`,
+		"a/b^c.go":   `a/b\^c.go`,
+		`a/b\c.go`:   `a/b\\c.go`,
+		"!x.go":      `\!x.go`,
+		"a/!x.go":    "a/!x.go",
+		"a b/c d.go": "a b/c d.go",
+	} {
+		if got := literalPattern(in); got != want {
+			t.Errorf("literalPattern(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
