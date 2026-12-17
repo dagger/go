@@ -1871,16 +1871,13 @@ type GoModule {
     }
   }
 
-  # One package's test binary, alone, in a directory as testBinarySet's: a
-  # set of one, or for gccgo, which compiles differently from the gc
-  # toolchain the per-package build replays, one go test -c without the Go
-  # cache volumes, as a package's testBinary builds it. Either has no binary
-  # when the package's test files are all for other platforms.
+  # Build a single package with the planner or directly with go test -c.
+  # Both paths omit the binary when all test files target other platforms.
   let testBinaryOne(inputs: GoTestInputs!, dir: String!): Directory! {
-    if (testGccgo(inputs)) {
+    if (nativeTestBuild(inputs)) {
       let name = testBinaryName(inputs.importPath, dir)
       let at = if (dir == ".") { name } else { dir + "/" + name }
-      testBuildBase(inputs)
+      let build = testBuildBase(inputs)
         .withoutMount("/go/pkg/mod")
         .withoutMount("/root/.cache/go-build")
         .withDirectory(".", inputs.source)
@@ -1891,17 +1888,37 @@ type GoModule {
           "sh", "-c",
           "mkdir -p /out && t=$(go list -e -f \"$3\" \"$2\") && if [ -n \"$t\" ]; then mkdir -p \"/out/$(dirname \"$1\")\" && go test -c -vet=off -o \"/out/$1\" \"$2\"; fi",
           "sh", at, packageArg(dir),
-          "{{if or .TestGoFiles .XTestGoFiles (and .Error (or .InvalidGoFiles (not .IgnoredGoFiles)))}}x{{end}}",
-        ])
-        .directory("/out")
+          # Go 1.17 added InvalidGoFiles to the go list template.
+          if (testGoBefore(inputs, "17")) {
+            "{{if or .TestGoFiles .XTestGoFiles (and .Error (not .IgnoredGoFiles))}}x{{end}}"
+          } else {
+            "{{if or .TestGoFiles .XTestGoFiles (and .Error (or .InvalidGoFiles (not .IgnoredGoFiles)))}}x{{end}}"
+          },
+        ], expect: ANY)
+      if (build.exitCode != 0) {
+        raise "go test -c failed\n" + build.stderr.trimSpace
+      }
+      build.directory("/out")
     } else {
       testBinarySet(inputs, [dir])
     }
   }
 
-  # Whether the test containers' GOFLAGS pick the gccgo compiler.
-  let testGccgo(inputs: GoTestInputs!): Boolean! {
-    gccgo(tool.goflagsFields(testBuildBase(inputs).envVariable("GOFLAGS") ?? ""))
+  # Compare minor versions of the toolchain that builds the tests. A
+  # custom base supplies its own Go version regardless of go.mod.
+  let testGoBefore(inputs: GoTestInputs!, minor: String!): Boolean! {
+    let v = if (baseImage == null) { inputs.version } else {
+      tool.baseGoEnv.GOVERSION.trimPrefix("go")
+    }
+    v.hasPrefix("1.") and (v.split(".")[1] ?? "").padLeft(4) < minor.padLeft(4)
+  }
+
+  # Go before 1.19 lacks go list -json=fields. Like gccgo it can also
+  # emit a build plan the per-package compiler cannot replay.
+  let nativeTestBuild(inputs: GoTestInputs!): Boolean! {
+    testGoBefore(inputs, "19") or gccgo(
+      tool.goflagsFields(testBuildBase(inputs).envVariable("GOFLAGS") ?? ""),
+    )
   }
 
   let testBuildBase(inputs: GoTestInputs!): Container! {
@@ -1916,7 +1933,7 @@ type GoModule {
   # files are all for other platforms, or its build's failure, as go test
   # still runs the packages that build. When the set fails as a whole, as when
   # a package can't load, each package is built alone, and the one that
-  # fails has its error in place of a binary. A gccgo build has no set.
+  # fails has its error in place of a binary. Native builds have no set.
   # tools, which the tests will run with, build at the same time as the set,
   # rather than after it: they are a block, so that nothing builds them
   # before this, and the two are fields of one {{ }}, whose fields run at
@@ -1924,7 +1941,7 @@ type GoModule {
   let testBinaries(inputs: GoTestInputs!, dirs: [String!]!, &tools: Directory!): [GoTestBinary!]! {
     let built = {{
       tools: tools.sync
-      set: if (testGccgo(inputs)) { null } else {
+      set: if (nativeTestBuild(inputs)) { null } else {
         {
           testBinarySet(inputs, dirs).sync
         } rescue {
@@ -2178,7 +2195,7 @@ type GoModule {
   # of dirs, as testBinaries builds them: one call for the module, which every
   # package of dirs asks for with the same arguments, so that the engine runs
   # it once. When the set fails as a whole, as when another of dirs can't
-  # load, or for gccgo, it is built as testBinaries builds it then. The tools
+  # load, or for a native build, it is built as in testBinaries. The tools
   # the tests run with build at the same time, as there.
   let selectedTestBinary(inputs: GoTestInputs!, dirs: [String!]!, dir: String!): GoTestBinary! {
     let built = {{
@@ -2186,7 +2203,7 @@ type GoModule {
         "go-test-report",
         testReportHelper,
       ).sync,
-      set: if (testGccgo(inputs)) { null } else {
+      set: if (nativeTestBuild(inputs)) { null } else {
         {
           testBinarySet(inputs, dirs).sync
         } rescue {
