@@ -201,7 +201,7 @@ func supportedDirective(filePath string, position token.Position, comment string
 		position: position.String(),
 		comment:  comment,
 	}
-	ok := directive.isEmbed() || directive.isTestInclude() || directive.isGenerateInclude() || directive.hasName("go:generate:container") || directive.isGenerate()
+	_, _, ok := directive.line()
 	return directive, ok
 }
 
@@ -367,10 +367,13 @@ func (d goDirective) line() (string, string, bool) {
 		nameEnd = len(line)
 	}
 	name := line[:nameEnd]
-	if name != "go:embed" && name != "go:test:include" && name != "go:generate:include" && name != "go:generate:container" && name != "go:generate" {
-		return "", "", false
+	switch name {
+	case "go:embed", "go:generate",
+		"go:test:include", "go:test:container", "go:test:service",
+		"go:generate:include", "go:generate:container", "go:generate:service":
+		return name, line[nameEnd:], true
 	}
-	return name, line[nameEnd:], true
+	return "", "", false
 }
 
 // generateGoDashC recognizes go generate commands that change directory with -C.

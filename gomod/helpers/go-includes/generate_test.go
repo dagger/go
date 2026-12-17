@@ -105,13 +105,17 @@ func TestGenerationContainers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			got, err := index.generateContainersFor(".")
+			scan := index.scanModule(".", false, true)
+			got := map[string]string{}
+			for dir, env := range scan.generateEnvs {
+				got[dir] = env.Container
+			}
 			if tc.err != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.err) {
-					t.Fatalf("got %v, want error containing %q", err, tc.err)
+				if !strings.Contains(scan.failure, tc.err) {
+					t.Fatalf("got %v, want error containing %q", scan.failure, tc.err)
 				}
-				if !strings.Contains(err.Error(), ".go:") {
-					t.Fatalf("error has no source position: %v", err)
+				if !strings.Contains(scan.failure, ".go:") {
+					t.Fatalf("error has no source position: %v", scan.failure)
 				}
 				// A bad directive is one module's problem: the scan records
 				// it against that module and carries on, so every other
@@ -132,8 +136,8 @@ func TestGenerationContainers(t *testing.T) {
 				}
 				return
 			}
-			if err != nil || !reflect.DeepEqual(got, tc.want) {
-				t.Fatalf("got %v, %v; want %v", got, err, tc.want)
+			if scan.failure != "" || !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("got %v, %v; want %v", got, scan.failure, tc.want)
 			}
 		})
 	}

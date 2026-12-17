@@ -1,15 +1,18 @@
 package main
 
 import (
+	"encoding/json"
 	"flag"
 	"fmt"
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -24,8 +27,8 @@ import (
 // include patterns per module. All reads are os.ReadFile.
 func runAll(cliArgs []string) error {
 	flags := flag.NewFlagSet("go-includes", flag.ExitOnError)
-	test := flags.Bool("test", false, "also follow //go:test:include directives")
-	generate := flags.Bool("generate", false, "also follow //go:generate:include directives and go:generate go -C modules")
+	test := flags.Bool("test", false, "collect test directives and follow //go:test:include")
+	generate := flags.Bool("generate", false, "collect generator directives and follow //go:generate:include and go:generate go -C modules")
 	root := flags.String("root", ".", "workspace root to scan")
 	outputDir := flags.String("output-dir", "", "directory to write one file of include patterns per module to")
 	goflags := flags.String("goflags", "", "GOFLAGS go test runs with, for the build tags discovery lists tests for")
@@ -108,12 +111,20 @@ func (index *localIndex) writeAllDir(dir string, test, generate bool) error {
 		}
 		if generate {
 			files[moduleOutputFile(moduleRoot, ".generatedirs")] = strings.Join(scan.generateDirs, "\n")
-			// Keyed by generate directory rather than module root: a container
-			// is chosen per directory, and a directory with none records the
-			// empty string so a reader never has to tell absent from empty.
-			for _, generateDir := range scan.generateDirs {
-				files[moduleOutputFile(generateDir, ".generatecontainer")] = scan.generateContainers[generateDir]
+		}
+		// Only directories with directives appear in the index.
+		for suffix, envs := range map[string]environments{
+			".testenv.json":     scan.testEnvs,
+			".generateenv.json": scan.generateEnvs,
+		} {
+			if envs == nil {
+				continue
 			}
+			data, err := json.Marshal(envs)
+			if err != nil {
+				return err
+			}
+			files[moduleOutputFile(moduleRoot, suffix)] = string(data)
 		}
 		for name, contents := range files {
 			if err := writeModuleOutput(dir, name, contents); err != nil {
@@ -244,11 +255,11 @@ func linesWithTrailer(lines []string) string {
 // moduleScan is one module's slice of the workspace scan, or the reason there
 // is none.
 type moduleScan struct {
-	includes           []string
-	testDirs           []string
-	generateDirs       []string
-	generateContainers map[string]string
-	failure            string
+	includes               []string
+	testDirs               []string
+	generateDirs           []string
+	testEnvs, generateEnvs environments
+	failure                string
 }
 
 // scanModule computes one module's inputs, returning the failure as data
@@ -258,24 +269,30 @@ func (index *localIndex) scanModule(moduleRoot string, test, generate bool) modu
 	if err != nil {
 		return moduleScan{failure: err.Error() + "\n"}
 	}
-	var generateDirs []string
-	var generateContainers map[string]string
+	scan := moduleScan{includes: includes, testDirs: index.testDirectoriesFor(moduleRoot)}
+	// Use the directives cached by includesFor, without following its
+	// imports. A dependency module cannot set the caller's environment.
+	directives, err := index.directives(moduleRoot)
+	if err != nil {
+		return moduleScan{failure: err.Error() + "\n"}
+	}
+	if test {
+		scan.testEnvs = executionEnvs(directives, "test")
+	}
 	if generate {
-		generateDirs, err = index.generateDirectoriesFor(moduleRoot)
+		scan.generateDirs, err = index.generateDirectoriesFor(moduleRoot)
 		if err != nil {
 			return moduleScan{failure: err.Error() + "\n"}
 		}
-		generateContainers, err = index.generateContainersFor(moduleRoot)
-		if err != nil {
-			return moduleScan{failure: err.Error() + "\n"}
+		scan.generateEnvs = executionEnvs(directives, "generate")
+		// Report a deterministic error if several directories have invalid directives.
+		for _, dir := range slices.Sorted(maps.Keys(scan.generateEnvs)) {
+			if failure := scan.generateEnvs[dir].Failure; failure != "" {
+				return moduleScan{failure: failure + "\n"}
+			}
 		}
 	}
-	return moduleScan{
-		includes:           includes,
-		testDirs:           index.testDirectoriesFor(moduleRoot),
-		generateDirs:       generateDirs,
-		generateContainers: generateContainers,
-	}
+	return scan
 }
 
 // localIndex holds a workspace snapshot indexed for local include computation.

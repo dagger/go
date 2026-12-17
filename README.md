@@ -171,6 +171,58 @@ narrow it.
 
 #### Tests
 
+Copy the link that your Dagger CLI lists for the service or container.
+
+```shell
+dagger list services -a -f=link
+dagger list containers -a -f=link
+```
+
+For example, if the CLI lists `dag://#InternalDev.postgres`, put this
+directive in a Go file in the package that needs PostgreSQL.
+
+```go
+//go:test:service postgres dag://#InternalDev.postgres
+```
+
+The tests can connect to `postgres:5432` if the service listens on port
+5432. The first argument sets the hostname. The second identifies the
+service. Configure the database, user and credentials in the service and
+your test setup. The directive only connects the service.
+
+To run the tests in a different container, add a separate directive.
+
+```go
+//go:test:container dag://#InternalDev.testEnv
+```
+
+Dagger beta.31 and beta.32 list path links. On those versions, use
+`dag+service://internal-dev/postgres` and `dag+container://internal-dev/test-env`
+for the same examples. Dagger also accepts path links on `main`.
+
+You can use either directive alone or both together. Dagger builds test
+binaries with the module's usual Go toolchain. Only the selected package's
+test binary runs in the specified container. The container must have a shell
+and support that binary. It can omit Go. Dagger supplies `otelgotest` if
+the container lacks it. Each package runs independently.
+
+Both directives also accept image references. A service image must have a
+default command.
+
+```go
+//go:test:container docker.io/library/busybox:1.37.0
+//go:test:service web docker.io/library/nginx:1.28.0-alpine
+```
+
+Use one `:service` directive per hostname. Identical declarations in the same
+directory count once. Conflicting containers or addresses for the same
+hostname cause an error that identifies both declarations. The directives
+apply to the directory that contains them. A child directory has its own
+settings. Run the tests with `dagger check --go`. Plain `go test` ignores
+these directives.
+
+##### How checks run
+
 Each selected test has its own check. A check asks its package, taken from
 the selected packages, for `testResults`: that package's test binary, run once
 under `otelgotest -json`, with a report of its selected tests, and reads its
@@ -333,14 +385,20 @@ changes a file of a nested module keeps that change next to the nested module's
 own, and a merge conflict between two modules' changes fails the call.
 Use an explicit coordinating call when generators require an order.
 
-A directory can pick the container its generators run in with
-`//go:generate:container`, resolved with the caller's `Workspace.resolve` — a
-workspace container by name, such as `generate-env`, or an image reference such
-as `docker.io/library/golang:1.26.1-alpine`. Conflicting values in one
-directory are errors. Consecutive directories naming the same one share a
-container; when it changes, workspace files carry over so later commands still
-see earlier output. Without the directive, the directory uses the module's own
-base container.
+Generators can select a container and bind services independently of
+tests. The [test directive rules](#tests) also apply to generators.
+The generator container must have Go.
+
+```go
+//go:generate:container dag://#InternalDev.generateEnv
+//go:generate:service postgres dag://#InternalDev.postgres
+//go:generate go run ./cmd/schema
+```
+
+Without `//go:generate:container`, generators use the module's base
+container. When you run directories in sequence, consecutive directories
+with the same container and service bindings share container state. If
+either changes, Dagger carries the workspace files into a fresh container.
 
 A generator's own `generate` fails when the scan could not read its module,
 naming the file, while the collection's `generate` helper skips that module (see
@@ -546,7 +604,8 @@ you can act on. The scan catches the same fault and says
 reached import, as the go command resolves them without a `replace`. `--test`
 also follows `go:test:include`, and `--generate`
 also follows `go:generate:include` and the modules a `go:generate go -C`
-reaches. A lint run asks for neither, because golangci-lint and Staticcheck
+reaches. Each flag also collects its own `:container` and `:service`
+directives. A lint run asks for neither, because golangci-lint and Staticcheck
 type check the code rather than run it.
 
 **Selection is one syntax, asserted in one place.** `gomod`'s suite owns the

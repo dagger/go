@@ -1312,10 +1312,10 @@ type Module {
   against its own workspace.
   """
   generateContainer(ws: Workspace!, directory: String!): String! {
-    scanned(ws, false, true)
-      .file(stemFor(directory) + ".generatecontainer")
-      .contents
-      .trimSpace
+    let data = scanned(ws, false, true).file(outputStem + ".generateenv.json").contents
+    let environments = JSON.decode(data) :: Map[{{container: String!}}!]!
+    let env = environments.get(directory)
+    if (env == null) { "" } else { env!.container }
   }
 
   """

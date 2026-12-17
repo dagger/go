@@ -1145,7 +1145,8 @@ type GoModule {
     # Whether the test setting selects this module: its keys and its test names
     # both follow it.
     let testing = skipTest(ws) == false
-    let catalogue = tool.moduleCatalogue(tool.discoveryScan(ws), path, testing)
+    let scan = tool.discoveryScan(ws)
+    let catalogue = tool.moduleCatalogue(scan, path, testing)
     # In byte order already: discovery lists a module's packages by workspace path.
     let paths = tool.packageKeys(ws, catalogue.lines, testing)
     let empty: [String!]! = []
@@ -1169,6 +1170,11 @@ type GoModule {
       selected
     }
     let inputs = if (records.any { pkg => pkg.tests.length > 0 }) { testInputs(ws) } else { null }
+    let environments: Map[GoEnvironmentSpec!]! = if (inputs == null) {
+      [:]
+    } else {
+      environmentSpecs(scan, "test")
+    }
     GoPackages(
       paths: paths,
       mountPath: mountPath,
@@ -1180,6 +1186,7 @@ type GoModule {
           directory: pkg.directory,
           tests: GoTests(
             names: pkg.tests.uniq,
+            environment: environmentFor(ws, pkg.directory, environments.get(pkg.directory)),
             directory: dir,
             module: self,
             inputs: inputs,
@@ -1409,15 +1416,15 @@ type GoModule {
   }
 
   """
-  A cache-mounted Go container made ready for this module's commands: the
+  A container made ready for this module's commands: the
   workspace mount path as workdir, GOFLAGS when configured, and any ignored
   settings announced.
 
-  Taken as an argument rather than built here, because a generate directory
+  Taken as an argument rather than built here, because a generator or test
   may name its own container and it has to be prepared the same way.
   """
-  let prepareBase(cached: Container!): Container! {
-    let ctr = gomod.withWarnings(cached, warnings).withWorkdir(mountPath)
+  let prepareBase(base: Container!): Container! {
+    let ctr = gomod.withWarnings(base, warnings).withWorkdir(mountPath)
     if (goflags == null) { ctr } else { ctr.withEnvVariable("GOFLAGS", goflags) }
   }
 
@@ -1533,7 +1540,7 @@ type GoModule {
     if (skipTest(ws)) {
       null
     } else {
-      { testExec(ws).sync; null } rescue {
+      { testExec(ws); null } rescue {
         err: Error => err.message
       }
     }
@@ -1593,23 +1600,59 @@ type GoModule {
     }
   }
 
+  # The scanner only emits entries for directories with directives. Decode
+  # once per module and look up each selected directory by workspace path.
+  let environmentSpecs(scan: Directory!, operation: String!): Map[GoEnvironmentSpec!]! {
+    let stem = if (path == ".") { "_root_" } else { path }
+    let data = scan.file(stem + "." + operation + "env.json").contents
+    JSON.decode(data) :: Map[GoEnvironmentSpec!]!
+  }
+
+  # Resolve IDs here so an invalid reference fails its own directory when
+  # run, rather than the entire collection during serialization.
+  let environmentFor(ws: Workspace!, dir: String!, spec: GoEnvironmentSpec): GoExecutionEnv! {
+    if (spec == null) {
+      GoExecutionEnv(path: dir, key: "", bindings: [])
+    } else {
+      let record = spec!
+      {
+        if (record.failure != "") { raise record.failure }
+        GoExecutionEnv(
+          path: dir,
+          key: JSON.encode({{
+            container: record.container,
+            services: record.services
+          }}),
+          container: if (record.container == "") {
+            null
+          } else {
+            let selected = ws.resolve(record.container).container.withoutEntrypoint
+            selected.id
+            selected
+          },
+          bindings: record.services.map { binding =>
+            let service = binding.resolveServicePolyfill(ws)
+            service.id
+            GoServiceBinding(name: binding.name, service: service)
+          },
+        )
+      } rescue {
+        err: Error => GoExecutionEnv(path: dir, key: "", bindings: [], failure: err.message)
+      }
+    }
+  }
+
   let prepareGeneration(ws: Workspace!, dirs: [String!]!): GoGenerateInputs! {
+    let environments: Map[GoEnvironmentSpec!]! = if (dirs.length == 0) {
+      [:]
+    } else {
+      environmentSpecs(lib.scan(ws, generate: true), "generate")
+    }
     GoGenerateInputs(
       modulePath: path,
       source: if (dirs.length == 0) { null } else { source(ws, generate: true) },
       version: if (dirs.length == 0 or baseImage != null) { "" } else { toolchainVersion(ws) },
-      directories: dirs.map { dir =>
-        {
-          let value = lib.at(path).generateContainer(ws, dir)
-          GoGenerateDirectory(
-            path: dir,
-            value: value,
-            container: if (value == "") { null } else { ws.resolve(value).container.withoutEntrypoint },
-          )
-        } rescue {
-          err: Error => GoGenerateDirectory(path: dir, value: "", failure: err.message)
-        }
-      },
+      directories: dirs.map { dir => environmentFor(ws, dir, environments.get(dir)) },
     )
   }
 
@@ -1632,20 +1675,20 @@ type GoModule {
 
   let generateExecFrom(inputs: GoGenerateInputs!): Container! {
     let initial = baseFor(inputs.version).withDirectory(".", inputs.source!)
-    inputs.directories.reduce(GoGeneration(container: initial, value: "")) { state, dir =>
+    inputs.directories.reduce(GoGeneration(container: initial, key: "")) { state, dir =>
       if (dir.failure != null) { raise dir.failure! }
-      let ctr = if (dir.value == state.value) {
+      let ctr = if (dir.key == state.key) {
         state.container
       } else {
-        let selected = if (dir.value == "") {
+        let selected = if (dir.container == null) {
           baseFor(inputs.version)
         } else {
           prepareBase(gomod.withGoCaches(dir.container!))
         }
-        selected.withDirectory(mountPath, state.container.directory(mountPath))
+        dir.bind(selected).withDirectory(mountPath, state.container.directory(mountPath))
       }
       GoGeneration(
-        value: dir.value,
+        key: dir.key,
         container: ctr
           .withWorkdir(mountPath + "/" + dir.path)
           .withExec(["go", "generate", "."], experimentalPrivilegedNesting: true),
@@ -1731,19 +1774,24 @@ type GoModule {
     name == "" or name == "root" or name == "0"
   }
 
-  # Who owns the source in the test container: the user the default image runs
-  # the tests as, so that a test writing beside its files, or running a tool
-  # that does, can, as in a checkout on a laptop or a runner. A custom base's
-  # files are the base's user's own business, so they stay as they are.
-  let testOwner: String { if (baseImage == null) { "runner" } else { null } }
+  let testEnvFrom(inputs: GoTestInputs!, env: GoExecutionEnv!, shared: Container = null): Container! {
+    if (env.failure != null) { raise env.failure! }
+    let base = if (env.container == null and shared != null) {
+      shared!
+    } else {
+      prepareTestContainer(inputs, env.container)
+    }
+    env.bind(base)
+  }
 
-  """
-  Test container with this module's sources, testdata, and otelgotest in
-  place, before any test command runs.
-  """
-  let testEnvFrom(inputs: GoTestInputs!): Container! {
+  # A custom runtime needs a shell and otelgotest, but no Go toolchain.
+  # Keep the user and mounts it supplies. The default runner owns its source
+  # so tests can write beside their files.
+  let prepareTestContainer(inputs: GoTestInputs!, custom: Container): Container! {
+    let base = if (custom == null) { testBase(inputs.version) } else { prepareBase(custom!) }
+    let testOwner = if (baseImage == null and custom == null) { "runner" } else { null }
     gomod
-      .withTool(testBase(inputs.version), "otelgotest", testRunner)
+      .withTool(base, "otelgotest", testRunner)
       .withDirectory(".", inputs.source, owner: testOwner)
       .withDirectory(".", inputs.testData, owner: testOwner)
       # A test that serves a Dagger module needs that module's config, which is
@@ -1966,14 +2014,15 @@ type GoModule {
   }
 
   """
-  Container that has run every test of this module, a package at a time, as
+  Run every test of this module, a package at a time, as
   go test ./... runs them. It fails when a package with tests does not
   build, or when its tests fail; the packages that do build run whatever
   else fails.
   """
-  let testExec(ws: Workspace!): Container! {
+  let testExec(ws: Workspace!): Void {
     let inputs = wsTestInputs(ws)
-    let tested = lib.at(path).testDirectories(ws).map { p => relativeDir(p) }.filter { dir => matchesAll(dir) }
+    let dirs = lib.at(path).testDirectories(ws).filter { dir => matchesAll(relativeDir(dir)) }
+    let tested = dirs.map { dir => relativeDir(dir) }
     let binaries = moduleTestBinaries(inputs, tested)
     # go test fails when ./... matches no package: here, when no package's
     # test files build for the platform and the module has no Go file that
@@ -1981,11 +2030,22 @@ type GoModule {
     if (tested.length > 0 and binaries.length == 0 and moduleGoFiles(inputs).length == 0) {
       raise "no packages to test"
     }
-    let env = testEnvFrom(inputs)
+    let environments = environmentSpecs(lib.scan(ws, test: true), "test")
     # Every package's exec runs at once, as go test runs packages in
     # parallel: one file from each, merged and synced.
     let ran = {
+      # Share the unbound container only. A package's services must never
+      # reach its siblings. A module with only custom runtimes skips it.
+      let shared: Container = null
       binaries.filter { b => b.file != null }.reduce(directory) { out, binary =>
+        let dir = packagePath(binary.directory)
+        let spec = environments.get(dir)
+        if (shared == null and (spec == null or spec!.container == "")) {
+          shared = prepareTestContainer(inputs, null)
+        }
+        let env = if (spec == null) { shared! } else {
+          testEnvFrom(inputs, environmentFor(ws, dir, spec), shared)
+        }
         let done = packageTestEnv(env, binary)
           .withExec(packageTestArgs(env, inputs, binary, false, []), daggerInDaggerNewSession: true)
           .withNewFile("/dagger-go-test/ran", "")
@@ -2000,7 +2060,7 @@ type GoModule {
       "Go tests in " + packagePath(b.directory) + ": " + b.failure!
     } + [ran].filter { f => f != "" }
     if (failures.length > 0) { raise failures.join("\n") }
-    env
+    null
   }
 
   # The module's Go files that aren't tests', in directories ./... matches:
@@ -2039,7 +2099,12 @@ type GoModule {
   Run the named tests in one package, or all of them when names is empty,
   naming the package when they fail.
   """
-  let runPackageTests(ws: Workspace!, dir: String!, names: [String!]!): Void {
+  let runPackageTests(
+    ws: Workspace!,
+    dir: String!,
+    names: [String!]!,
+    environment: GoExecutionEnv!,
+  ): Void {
     let inputs = wsTestInputs(ws)
     let run = if (names.length == 0) { [] } else { ["-test.run=^(" + names.join("|") + ")$"] }
     let binaries = testBinaries(inputs, [dir]) { directory.withFile("otelgotest", testRunner) }
@@ -2050,7 +2115,7 @@ type GoModule {
     # A package whose test files are all for other platforms has no test
     # binary, and go test reports it has none and passes it.
     if (binary.file != null) {
-      let env = testEnvFrom(inputs)
+      let env = testEnvFrom(inputs, environment)
       packageTestEnv(env, binary)
         .withExec(packageTestArgs(env, inputs, binary, false, run), daggerInDaggerNewSession: true)
         .sync rescue {
@@ -2101,7 +2166,7 @@ type GoModule {
       dir,
     )
     packageResults(
-      testEnvFrom(inputs),
+      tests.environment,
       inputs,
       binary,
       selection,
@@ -2145,7 +2210,7 @@ type GoModule {
   # rank among them, empty when it passed: what its test binary reported, or
   # its build failure.
   let packageResults(
-    env: Container!,
+    environment: GoExecutionEnv!,
     inputs: GoTestInputs!,
     binary: GoTestBinary!,
     tests: GoTestSelection!,
@@ -2157,6 +2222,7 @@ type GoModule {
         out.withNewFile(`${tests.names.filter { other => other < name }.length}`, failure)
       }
     } else {
+      let env = testEnvFrom(inputs, environment)
       let selection = JSON.encode([{{pkg: tests.pkg, names: tests.names}}])
       # A package whose test files are all for other platforms has no test
       # binary, and go test -json reports it as having no test files.
@@ -2756,6 +2822,7 @@ type GoTests @collection {
 
   let module: GoModule!
   let inputs: GoTestInputs
+  let environment: GoExecutionEnv!
 
   """
   The test function with this name.
@@ -2777,9 +2844,9 @@ type GoTests @collection {
       delta.addedKeys.length == 0 and delta.removedKeys.length == 0
     }
     if (whole) {
-      module.runPackageTests(ws, directory, [])
+      module.runPackageTests(ws, directory, [], environment)
     } else if (names.length > 0) {
-      module.runPackageTests(ws, directory, names)
+      module.runPackageTests(ws, directory, names, environment)
     }
     null
   }
@@ -2841,20 +2908,61 @@ type GoGenerateInputs {
   let source: Directory
   let version: String!
   let failure: String
-  let directories: [GoGenerateDirectory!]!
+  let directories: [GoExecutionEnv!]!
 }
 
-type GoGenerateDirectory {
+type GoEnvironmentSpec {
+  let container: String!
+  let services: [GoServiceSpec!]!
+  let failure: String!
+}
+
+type GoServiceSpec {
+  let name: String!
+  let address: String!
+
+  # TODO Remove this polyfill and use ws.resolve(binding.address).service
+  # once our minimum engine version includes https://github.com/dagger/dagger/issues/15557
+  let resolveServicePolyfill(ws: Workspace!): Service! {
+    let ref = ws.resolve(address)
+    if (address.hasPrefix("dag://") or address.hasPrefix("dag+service://")) {
+      ref.service
+    } else {
+      # Register the image's ports so Dagger waits for them at startup.
+      let image = ref.container
+      image.exposedPorts.{{port, protocol}}.reduce(image) { ready, port =>
+        ready.withExposedPort(port.port, protocol: port.protocol)
+      }.asService
+    }
+  }
+}
+
+type GoServiceBinding {
+  let name: String!
+  let service: Service!
+}
+
+# A directory's execution environment. Only generators carry state between
+# directories, and only when the container and all bindings match.
+type GoExecutionEnv {
   let path: String!
-  let value: String!
+  let key: String!
   let container: Container
+  let bindings: [GoServiceBinding!]!
   let failure: String
+
+  let bind(ctr: Container!): Container! {
+    bindings.reduce(ctr) { current, binding => current.withServiceBinding(
+      binding.name,
+      binding.service,
+    ) }
+  }
 }
 
 # Carry workspace files across changes in the generation container.
 type GoGeneration {
   let container: Container!
-  let value: String!
+  let key: String!
 }
 
 # A package's selected tests, as the engine's filtered collection gives them,

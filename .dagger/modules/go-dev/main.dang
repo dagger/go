@@ -3525,6 +3525,143 @@ type GoDev {
       .withServiceBinding("generator-input", service)
   }
 
+  httpService: Service! {
+    container
+      .from("busybox:1.37.0")
+      .withNewFile("/www/value", "service response\n")
+      .withExposedPort(8080)
+      .asService(args: ["httpd", "-f", "-p", "8080", "-h", "/www"])
+  }
+
+  """
+  A test package can select its runtime and bind services independently.
+  Exercise the module, package and individual check entry points.
+  """
+  testEnvironmentCheck(ws: Workspace!): Void @check {
+    let root = "fixtures/test-environment"
+    let fixture = directory
+      .withNewFile("go.mod", "module example.com/environment\n\ngo 1.27.3\n")
+      .withNewFile("main_test.go", ```go
+        package fixture
+        import ("os"; "os/exec"; "testing")
+        //go:test:service postgres dag+service://go-dev/http-service
+        func TestDefault(t *testing.T) {
+          if os.Getuid() != 1001 { t.Fatal("lost default user") }
+          b, err := exec.Command("wget", "-qO-", "http://postgres:8080/value").CombinedOutput()
+          if err != nil || string(b) != "service response\n" { t.Fatalf("postgres: %s %v", b, err) }
+        }
+      ``` + "\n")
+      .withNewFile("plain/main_test.go", ```go
+        package plain
+        import ("os"; "os/exec"; "testing")
+        func TestPlain(t *testing.T) {
+          if os.Getuid() != 1001 { t.Fatal("lost default user") }
+          if err := exec.Command("wget", "-qO-", "http://postgres:8080/value").Run(); err == nil {
+            t.Fatal("inherited a service from another package using the default container")
+          }
+        }
+      ``` + "\n")
+      .withNewFile("custom/input.txt", "input\n")
+      .withNewFile("custom/main_test.go", ```go
+        package custom
+        import ("os"; "os/exec"; "testing")
+        //go:test:include input.txt
+        //go:test:container dag://go-dev/generate-env
+        //go:test:service backend dag://go-dev/http-service
+        func TestCustom(t *testing.T) {
+          if os.Getenv("GENERATOR_BASE") != "workspace" || os.Getenv("GOFLAGS") != "-tags=custom" {
+            t.Fatal("missing test environment")
+          }
+          if b, err := os.ReadFile("input.txt"); err != nil || string(b) != "input\n" { t.Fatal("missing input", err) }
+          for host, want := range map[string]string{"backend": "service response\n", "generator-input": "service binding retained\n"} {
+            b, err := exec.Command("wget", "-qO-", "http://"+host+":8080/value").CombinedOutput()
+            if err != nil || string(b) != want { t.Fatalf("%s: %s %v", host, b, err) }
+          }
+        }
+      ``` + "\n")
+      .withNewFile("image/main_test.go", ```go
+        package image
+        import ("os"; "os/exec"; "testing")
+        //go:test:container docker.io/library/busybox:1.37.0
+        func TestImage(t *testing.T) {
+          if _, err := exec.LookPath("go"); err == nil { t.Fatal("unexpected toolchain") }
+          if os.Getenv("GENERATOR_BASE") != "" { t.Fatal("inherited sibling container") }
+          if err := exec.Command("wget", "-qO-", "http://postgres:8080/value").Run(); err == nil {
+            t.Fatal("inherited sibling service")
+          }
+        }
+      ``` + "\n")
+    let caller = ws.withDirectory(root, fixture).withWorkdir(root)
+    let tool = go(test: [root], goflags: "-tags=custom", mountPath: "/custom/ws")
+    let mod = tool.module(caller, root, findUp: false)
+    mod.test(caller)
+    mod.packages(caller).get(key: root + "/custom").tests.test(caller)
+    ranTests(tool, caller, root, root, ["TestDefault"])
+    ranTests(tool, caller, root, root + "/custom", ["TestCustom"])
+    ranTests(tool, caller, root, root + "/image", ["TestImage"])
+    null
+  }
+
+  """
+  A binding change resets the generator container but carries the files forward.
+  """
+  generationServicesCheck(ws: Workspace!): Void @check {
+    let root = "fixtures/generation-services"
+    let fixture = directory
+      .withNewFile("go.mod", "module example.com/generation-services\n\ngo 1.27.3\n")
+      .withNewFile("generate.go", ```go
+        package fixture
+        //go:generate:service db dag+service://go-dev/http-service
+        //go:generate sh -ec "wget -qO value.txt http://db:8080/value; touch /state"
+      ``` + "\n")
+      .withNewFile("a/generate.go", ```go
+        package a
+        //go:generate:service db dag+service://go-dev/http-service
+        //go:generate sh -ec "test -f /state; cat ../value.txt > copy.txt"
+      ``` + "\n")
+      .withNewFile("b/generate.go", ```go
+        package b
+        //go:generate sh -ec "test ! -f /state; if wget -qO- http://db:8080/value; then exit 1; fi; cat ../a/copy.txt > clean.txt"
+      ``` + "\n")
+    let caller = ws.withDirectory(root, fixture)
+    let tool = go(generate: [root + "/**"])
+    let changes = tool.module(caller, root, findUp: false).generate(caller)
+    assert(
+      changes.layer.file(root + "/b/clean.txt").contents == "service response\n",
+      "lost generated output",
+    )
+    let leaf = tool.generators(caller).get(key: root).generate
+    assert(leaf.layer.file(root + "/value.txt").contents == "service response\n", "generator lost its service")
+    null
+  }
+
+  """
+  Report bad directives only when running the affected package.
+  """
+  testEnvironmentErrorsCheck(ws: Workspace!): Void @check {
+    let root = "fixtures/test-environment-errors"
+    let test = "package fixture\nimport \"testing\"\nfunc TestEnv(t *testing.T) {}\n"
+    let missing = "dag+service://go-dev/missing-service"
+    let fixture = directory
+      .withNewFile("go.mod", "module example.com/environment-errors\n\ngo 1.27.3\n")
+      .withNewFile("main_test.go", test)
+      .withNewFile("broken/main_test.go", test + "//go:test:service db " + missing + "\n")
+      .withNewFile("conflict/main_test.go", test + "//go:test:container first\n//go:test:container second\n")
+    let caller = ws.withDirectory(root, fixture)
+    let tool = go(test: [root])
+    ranTests(tool, caller, root, root, ["TestEnv"])
+    [{{dir: "broken", want: missing}}, {{dir: "conflict", want: "conflict/main_test.go:5"}}].map { item =>
+      let result = {
+        ranTests(tool, caller, root, root + "/" + item.dir, ["TestEnv"])
+        "unexpected success"
+      } rescue {
+        err: Error => err.message
+      }
+      assert(result.contains(item.want), "expected " + item.want + " in: " + result)
+    }
+    null
+  }
+
   containerLabel: String! = "not a container"
 
   """
@@ -3763,6 +3900,29 @@ type GoDev {
 
   let selectionArgs(alias: String! = "go"): [String!]! {
     ["m1/p1", "m1/p2", "m2/p1", "m2/p2"].map { pkg => "--" + alias + "-package=" + pkg } + ["TestFoo", "TestBar"].map { name => "--" + alias + "-test=" + name }
+  }
+
+  """
+  The CLI can run a test in an image without Go. Its service image supplies
+  the command and port. A broken sibling must not prevent selection.
+  """
+  selectedTestEnvironmentCheck(ws: Workspace!): Void @check {
+    let fixture = directory
+      .withNewFile("go.mod", "module example.com/selected\n\ngo 1.27.3\n")
+      .withNewFile("web/main_test.go", ```go
+        package web
+        import ("os/exec"; "strings"; "testing")
+        //go:test:container docker.io/library/busybox:1.37.0
+        //go:test:service web docker.io/library/nginx:1.28.0-alpine@sha256:30f1c0d78e0ad60901648be663a710bdadf19e4c10ac6782c235200619158284
+        func TestWeb(t *testing.T) {
+          b, err := exec.Command("wget", "-qO-", "http://web").CombinedOutput()
+          if err != nil || !strings.Contains(string(b), "Welcome to nginx!") {
+            t.Fatalf("web: %s %v", b, err)
+          }
+        }
+      ``` + "\n")
+      .withNewFile("broken/main_test.go", "package broken\nimport \"testing\"\n//go:test:service db dag+service://missing/db\nfunc TestBroken(t *testing.T) {}\n")
+    selectedCheck(ws, fixture, ["--go-package=web"], passed: 1)
   }
 
   selectedTestsCheck(ws: Workspace!): Void @check {
