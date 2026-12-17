@@ -1631,7 +1631,7 @@ type GoModule {
             selected
           },
           bindings: record.services.map { binding =>
-            let service = resolveService(ws, binding.address)
+            let service = binding.resolveServicePolyfill(ws)
             service.id
             GoServiceBinding(name: binding.name, service: service)
           },
@@ -1639,19 +1639,6 @@ type GoModule {
       } rescue {
         err: Error => GoExecutionEnv(path: dir, key: "", bindings: [], failure: err.message)
       }
-    }
-  }
-
-  # A DAG link names a configured service. For an image, keep its default
-  # command and ask Dagger to wait for the ports the image exposes.
-  let resolveService(ws: Workspace!, address: String!): Service! {
-    if (address.hasPrefix("dag://") or address.hasPrefix("dag+service://")) {
-      ws.resolve(address).service
-    } else {
-      let image = ws.resolve(address).container
-      image.exposedPorts.{{port, protocol}}.reduce(image) { ready, port =>
-        ready.withExposedPort(port.port, protocol: port.protocol)
-      }.asService
     }
   }
 
@@ -2933,6 +2920,21 @@ type GoEnvironmentSpec {
 type GoServiceSpec {
   let name: String!
   let address: String!
+
+  # TODO Remove this polyfill and use ws.resolve(binding.address).service
+  # once our minimum engine version includes https://github.com/dagger/dagger/issues/15557
+  let resolveServicePolyfill(ws: Workspace!): Service! {
+    let ref = ws.resolve(address)
+    if (address.hasPrefix("dag://") or address.hasPrefix("dag+service://")) {
+      ref.service
+    } else {
+      # Register the image's ports so Dagger waits for them at startup.
+      let image = ref.container
+      image.exposedPorts.{{port, protocol}}.reduce(image) { ready, port =>
+        ready.withExposedPort(port.port, protocol: port.protocol)
+      }.asService
+    }
+  }
 }
 
 type GoServiceBinding {
