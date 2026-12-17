@@ -19,6 +19,7 @@ github.com/dagger/go
 ├── gomod/            the shared library. No checks.
 ├── golangci-lint/    lint
 ├── staticcheck/      lint
+├── gofmt/            format
 └── .dagger/          development checks for the root module
 ```
 
@@ -30,7 +31,11 @@ github.com/dagger/go
 dagger install github.com/dagger/go              # test, build, generate
 dagger install github.com/dagger/go/golangci-lint
 dagger install github.com/dagger/go/staticcheck
+dagger install github.com/dagger/go/gofmt
 ```
+
+Installing `go` alone does not check formatting. Install `gofmt` separately
+to enforce it with `dagger check` and apply it with `dagger generate`.
 
 `gomod` is a library, not a tool. You depend on it when you write a module; you
 do not install it to get checks.
@@ -471,6 +476,60 @@ project still inherits from its parent's. Select it with
 Go container, or in the module's own when its Go is newer, and `goVersion` is
 the Go toolchain. Test files are analyzed; tests are not executed.
 
+### `gofmt`
+
+`modules` discovers Go modules by `go.mod` at or below the working directory
+and includes the enclosing module. Each has one `generate` generator keyed by
+its workspace-relative root. A root module with several packages and a nested
+module in `sdk/go` has just two keys, `.` and `sdk/go`. No tool configuration
+file is needed.
+
+Each generator runs plain `gofmt -w .` from the module's Go toolchain. It
+walks all directories, including `testdata`, hidden and `_`-prefixed directories,
+and formats every `.go` file whose name does not start with a dot. This includes
+tests, generated code and files excluded by build constraints. It skips the
+module's root `vendor/` and stops at every nested `go.mod`, even when the
+nested module is excluded. It preserves symlinks and formats a linked file
+only at its own path, when that path is covered by a selected module.
+It never runs `goimports`, `gofmt -s` or `go generate`.
+
+| Setting | Meaning |
+| ------- | ------- |
+| `format` | Module roots to format, default `["**"]`. See [Scoping](#scoping). Excluded modules have no generator or stale check. |
+| `goVersion` | Override the Go version from each module's `go.mod` for all modules. |
+| `base` | Supply a container with its own Go toolchain and `gofmt`. This overrides `goVersion`, which is then recorded in `warnings`. |
+
+This `dagger.toml` example selects Go 1.26 and excludes the modules under
+`examples`.
+
+```toml
+[modules.gofmt.settings]
+format = ["**", "!examples"]
+goVersion = "1.26"
+# To supply your own toolchain, replace goVersion with this setting.
+# base = "golang:1.26-alpine"
+```
+
+Run these commands from the workspace root. Dagger v1.0.0-beta.32 prefixes
+generated paths with the working directory when run from a subdirectory.
+Select one module with `--gofmt-go-module=PATH`, or omit that flag to format
+all selected modules.
+
+```console
+$ dagger list generators --gofmt -a
+$ dagger generate --gofmt --gofmt-go-module=sdk/go --no-apply
+$ dagger call gofmt modules get --key=sdk/go generate as-patch contents
+$ dagger generate --gofmt --gofmt-go-module=sdk/go -y
+$ dagger check --gofmt --gofmt-go-module=sdk/go
+```
+
+`--no-apply` previews the changed paths and line counts. The `as-patch` call
+shows the full diff. Only `-y` in this example applies the changeset.
+Dagger's built-in stale check fails and shows the diff without writing files
+when formatting is due. After applying, another preview is empty and the
+check passes. A syntax error fails both generation and checking and names
+the offending file.
+
 ### `gomod`
 
 The shared library. It has no checks of its own and never will — two modules
@@ -655,6 +714,7 @@ dagger check -m .dagger/modules/go-dev            # the root go module
 dagger check -m gomod/.dagger/modules/e2e         # the shared library
 dagger check -m golangci-lint/.dagger/modules/e2e
 dagger check -m staticcheck/.dagger/modules/e2e
+dagger check --gofmt-checks                      # gofmt/.dagger/modules/e2e
 
 dagger check -m gomod/.dagger/modules/e2e scan-check   # or one check by name
 ```

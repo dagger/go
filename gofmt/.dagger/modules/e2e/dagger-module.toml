@@ -1,0 +1,9 @@
+name = "e2e"
+engineVersion = "v1.0.0-beta.15"
+
+[runtime]
+source = "dang"
+
+[[dependencies]]
+name = "gofmt"
+source = "../../.."
