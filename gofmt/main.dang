@@ -100,6 +100,17 @@ type GoModule {
   Format this module's Go files with gofmt.
   """
   generate(ws: Workspace!): Changeset! @generate {
+    let vendored = path
+      .split("/")
+      .reduce({{dir: "/", found: false}}) { state, segment =>
+        let dependency = segment == "vendor" and ws.findUp("go.mod", state.dir) == state.dir + "go.mod"
+        {{dir: state.dir + segment + "/", found: state.found or dependency}}
+      }
+      .found
+    if (vendored) { changeset } else { formatFiles(ws) }
+  }
+
+  let formatFiles(ws: Workspace!): Changeset! {
     let toolchain = if (tool.base == null) {
       gomod.goContainer(goVersion(ws)!)
     } else {
