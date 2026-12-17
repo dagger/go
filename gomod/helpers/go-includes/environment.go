@@ -10,8 +10,9 @@ import (
 
 // Only directories with directives need a record. A bad test environment
 // belongs to its package, so listing or running a sibling still works.
+type environments map[string]*executionEnv
+
 type executionEnv struct {
-	Directory string           `json:"directory"`
 	Container string           `json:"container"`
 	Services  []serviceBinding `json:"services"`
 	Failure   string           `json:"failure"`
@@ -24,26 +25,23 @@ type serviceBinding struct {
 
 // executionEnvs reads the same comments as :include. The empty binding name
 // denotes the container. A directory and name can have only one address.
-func executionEnvs(directives []goDirective, operation string) []executionEnv {
+func executionEnvs(directives []goDirective, operation string) environments {
 	prefix := "go:" + operation + ":"
 	type key struct{ dir, name string }
 	type declaration struct{ address, position string }
 	seen := map[key]declaration{}
-	byDir := map[string]int{}
-	envs := []executionEnv{}
+	envs := environments{}
 	for _, d := range directives {
 		name, _, _ := d.line()
 		if name != prefix+"container" && name != prefix+"service" {
 			continue
 		}
 		dir := path.Dir(d.filePath)
-		i, ok := byDir[dir]
-		if !ok {
-			i = len(envs)
-			byDir[dir] = i
-			envs = append(envs, executionEnv{Directory: dir, Services: []serviceBinding{}})
+		env := envs[dir]
+		if env == nil {
+			env = &executionEnv{Services: []serviceBinding{}}
+			envs[dir] = env
 		}
-		env := &envs[i]
 		if env.Failure != "" {
 			continue
 		}

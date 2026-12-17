@@ -1313,9 +1313,9 @@ type Module {
   """
   generateContainer(ws: Workspace!, directory: String!): String! {
     let data = scanned(ws, false, true).file(outputStem + ".generateenv.json").contents
-    let environments = JSON.decode(data) :: [{{directory: String!, container: String!}}!]!
-    let matches = environments.filter { env => env.directory == directory }
-    if (matches.length == 0) { "" } else { matches[0]!.container }
+    let environments = JSON.decode(data) :: Map[{{container: String!}}!]!
+    let env = environments.get(directory)
+    if (env == null) { "" } else { env!.container }
   }
 
   """

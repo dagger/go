@@ -33,16 +33,16 @@ var text = "//go:test:service db bogus"
 	if err := runAll([]string{"--root", root, "--output-dir", out, "--test", "--generate"}); err != nil {
 		t.Fatal(err)
 	}
-	for file, want := range map[string][]executionEnv{
+	for file, want := range map[string]environments{
 		"_root_.testenv.json": {
-			{Directory: ".", Container: "dag://#InternalDev.testEnv", Services: []serviceBinding{{"db", "dag://#InternalDev.postgres"}, {"web", "nginx:alpine"}}},
-			{Directory: "child", Services: []serviceBinding{{"db", "dag+service://tools/other"}}},
+			".":     {Container: "dag://#InternalDev.testEnv", Services: []serviceBinding{{"db", "dag://#InternalDev.postgres"}, {"web", "nginx:alpine"}}},
+			"child": {Services: []serviceBinding{{"db", "dag+service://tools/other"}}},
 		},
 		"_root_.generateenv.json": {
-			{Directory: ".", Services: []serviceBinding{{"db", "dag://#Tools.generatorDb"}}},
+			".": {Services: []serviceBinding{{"db", "dag://#Tools.generatorDb"}}},
 		},
 		"nested.testenv.json": {
-			{Directory: "nested", Services: []serviceBinding{{"db", "dag://tools/nested"}}},
+			"nested": {Services: []serviceBinding{{"db", "dag://tools/nested"}}},
 		},
 		"nested.generateenv.json": {},
 	} {
@@ -50,7 +50,7 @@ var text = "//go:test:service db bogus"
 		if err != nil {
 			t.Fatal(err)
 		}
-		var got []executionEnv
+		var got environments
 		if err := json.Unmarshal(data, &got); err != nil || !reflect.DeepEqual(got, want) {
 			t.Errorf("%s: got %s, %v; want %+v", file, data, err, want)
 		}
@@ -76,7 +76,7 @@ func TestExecutionDirectiveErrors(t *testing.T) {
 				first := directivesIn("a.go", []byte("package p\n"+prefix+"container one\n"+prefix+"service db one\n"))
 				second := directivesIn("b.go", []byte("package p\n"+prefix+tc.line+"\n"))
 				records := executionEnvs(append(first, second...), op)
-				if len(records) != 1 || !strings.Contains(records[0].Failure, "b.go:2") || !strings.Contains(records[0].Failure, tc.want) {
+				if len(records) != 1 || records["."] == nil || !strings.Contains(records["."].Failure, "b.go:2") || !strings.Contains(records["."].Failure, tc.want) {
 					t.Fatalf("expected b.go:2 and %q in %+v", tc.want, records)
 				}
 			})

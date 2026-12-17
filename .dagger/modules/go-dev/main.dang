@@ -3551,6 +3551,16 @@ type GoDev {
           if err != nil || string(b) != "service response\n" { t.Fatalf("postgres: %s %v", b, err) }
         }
       ``` + "\n")
+      .withNewFile("plain/main_test.go", ```go
+        package plain
+        import ("os"; "os/exec"; "testing")
+        func TestPlain(t *testing.T) {
+          if os.Getuid() != 1001 { t.Fatal("lost default user") }
+          if err := exec.Command("wget", "-qO-", "http://postgres:8080/value").Run(); err == nil {
+            t.Fatal("inherited a service from another package using the default container")
+          }
+        }
+      ``` + "\n")
       .withNewFile("custom/input.txt", "input\n")
       .withNewFile("custom/main_test.go", ```go
         package custom

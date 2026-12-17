@@ -7,10 +7,12 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -110,9 +112,8 @@ func (index *localIndex) writeAllDir(dir string, test, generate bool) error {
 		if generate {
 			files[moduleOutputFile(moduleRoot, ".generatedirs")] = strings.Join(scan.generateDirs, "\n")
 		}
-		// One sparse list per module and operation, even for a module with
-		// thousands of test packages. A disabled operation has no list.
-		for suffix, envs := range map[string][]executionEnv{
+		// Only directories with directives appear in the index.
+		for suffix, envs := range map[string]environments{
 			".testenv.json":     scan.testEnvs,
 			".generateenv.json": scan.generateEnvs,
 		} {
@@ -257,7 +258,7 @@ type moduleScan struct {
 	includes               []string
 	testDirs               []string
 	generateDirs           []string
-	testEnvs, generateEnvs []executionEnv
+	testEnvs, generateEnvs environments
 	failure                string
 }
 
@@ -284,9 +285,10 @@ func (index *localIndex) scanModule(moduleRoot string, test, generate bool) modu
 			return moduleScan{failure: err.Error() + "\n"}
 		}
 		scan.generateEnvs = executionEnvs(directives, "generate")
-		for _, env := range scan.generateEnvs {
-			if env.Failure != "" {
-				return moduleScan{failure: env.Failure + "\n"}
+		// Report a deterministic error if several directories have invalid directives.
+		for _, dir := range slices.Sorted(maps.Keys(scan.generateEnvs)) {
+			if failure := scan.generateEnvs[dir].Failure; failure != "" {
+				return moduleScan{failure: failure + "\n"}
 			}
 		}
 	}

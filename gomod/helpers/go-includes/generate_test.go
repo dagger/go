@@ -107,8 +107,8 @@ func TestGenerationContainers(t *testing.T) {
 			}
 			scan := index.scanModule(".", false, true)
 			got := map[string]string{}
-			for _, env := range scan.generateEnvs {
-				got[env.Directory] = env.Container
+			for dir, env := range scan.generateEnvs {
+				got[dir] = env.Container
 			}
 			if tc.err != "" {
 				if !strings.Contains(scan.failure, tc.err) {

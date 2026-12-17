@@ -1170,12 +1170,11 @@ type GoModule {
       selected
     }
     let inputs = if (records.any { pkg => pkg.tests.length > 0 }) { testInputs(ws) } else { null }
-    let environments = if (inputs == null) { [] } else { executionEnvs(
-      ws,
-      scan,
-      "test",
-      paths,
-    ) }
+    let environments: Map[GoEnvironmentSpec!]! = if (inputs == null) {
+      [:]
+    } else {
+      environmentSpecs(scan, "test")
+    }
     GoPackages(
       paths: paths,
       mountPath: mountPath,
@@ -1187,7 +1186,7 @@ type GoModule {
           directory: pkg.directory,
           tests: GoTests(
             names: pkg.tests.uniq,
-            environment: environmentFor(environments, pkg.directory),
+            environment: environmentFor(ws, pkg.directory, environments.get(pkg.directory)),
             directory: dir,
             module: self,
             inputs: inputs,
@@ -1601,24 +1600,25 @@ type GoModule {
     }
   }
 
-  # Resolve only the directories with directives. Checks have no Workspace
-  # at execution time. Read each ID inside the rescue block so a missing
-  # artifact fails its own directory when run, not the whole collection
-  # when the engine serializes its inputs.
-  let executionEnvs(
-    ws: Workspace!,
-    scan: Directory!,
-    operation: String!,
-    dirs: [String!]!,
-  ): [GoExecutionEnv!]! {
+  # The scanner only emits entries for directories with directives. Decode
+  # once per module and look up each selected directory by workspace path.
+  let environmentSpecs(scan: Directory!, operation: String!): Map[GoEnvironmentSpec!]! {
     let stem = if (path == ".") { "_root_" } else { path }
     let data = scan.file(stem + "." + operation + "env.json").contents
-    let records = JSON.decode(data) :: [{{directory: String!, container: String!, services: [{{name: String!, address: String!}}!]!, failure: String!}}!]!
-    records.filter { record => dirs.contains(record.directory) }.map { record =>
+    JSON.decode(data) :: Map[GoEnvironmentSpec!]!
+  }
+
+  # Resolve IDs here so an invalid reference fails its own directory when
+  # run, rather than the entire collection during serialization.
+  let environmentFor(ws: Workspace!, dir: String!, spec: GoEnvironmentSpec): GoExecutionEnv! {
+    if (spec == null) {
+      GoExecutionEnv(path: dir, key: "", bindings: [])
+    } else {
+      let record = spec!
       {
         if (record.failure != "") { raise record.failure }
         GoExecutionEnv(
-          path: record.directory,
+          path: dir,
           key: JSON.encode({{
             container: record.container,
             services: record.services
@@ -1637,12 +1637,7 @@ type GoModule {
           },
         )
       } rescue {
-        err: Error => GoExecutionEnv(
-          path: record.directory,
-          key: "",
-          bindings: [],
-          failure: err.message,
-        )
+        err: Error => GoExecutionEnv(path: dir, key: "", bindings: [], failure: err.message)
       }
     }
   }
@@ -1660,26 +1655,17 @@ type GoModule {
     }
   }
 
-  let environmentFor(environments: [GoExecutionEnv!]!, dir: String!): GoExecutionEnv! {
-    environments.filter { env => env.path == dir }[0] ?? GoExecutionEnv(
-      path: dir,
-      key: "",
-      bindings: [],
-    )
-  }
-
   let prepareGeneration(ws: Workspace!, dirs: [String!]!): GoGenerateInputs! {
-    let environments = if (dirs.length == 0) { [] } else { executionEnvs(
-      ws,
-      lib.scan(ws, generate: true),
-      "generate",
-      dirs,
-    ) }
+    let environments: Map[GoEnvironmentSpec!]! = if (dirs.length == 0) {
+      [:]
+    } else {
+      environmentSpecs(lib.scan(ws, generate: true), "generate")
+    }
     GoGenerateInputs(
       modulePath: path,
       source: if (dirs.length == 0) { null } else { source(ws, generate: true) },
       version: if (dirs.length == 0 or baseImage != null) { "" } else { toolchainVersion(ws) },
-      directories: dirs.map { dir => environmentFor(environments, dir) },
+      directories: dirs.map { dir => environmentFor(ws, dir, environments.get(dir)) },
     )
   }
 
@@ -1801,14 +1787,23 @@ type GoModule {
     name == "" or name == "root" or name == "0"
   }
 
+  let testEnvFrom(inputs: GoTestInputs!, env: GoExecutionEnv!, shared: Container = null): Container! {
+    if (env.failure != null) { raise env.failure! }
+    let base = if (env.container == null and shared != null) {
+      shared!
+    } else {
+      prepareTestContainer(inputs, env.container)
+    }
+    env.bind(base)
+  }
+
   # A custom runtime needs a shell and otelgotest, but no Go toolchain.
   # Keep the user and mounts it supplies. The default runner owns its source
   # so tests can write beside their files.
-  let testEnvFrom(inputs: GoTestInputs!, env: GoExecutionEnv!): Container! {
-    if (env.failure != null) { raise env.failure! }
-    let base = if (env.container == null) { testBase(inputs.version) } else { prepareBase(env.container!) }
-    let testOwner = if (baseImage == null and env.container == null) { "runner" } else { null }
-    let prepared = gomod
+  let prepareTestContainer(inputs: GoTestInputs!, custom: Container): Container! {
+    let base = if (custom == null) { testBase(inputs.version) } else { prepareBase(custom!) }
+    let testOwner = if (baseImage == null and custom == null) { "runner" } else { null }
+    gomod
       .withTool(base, "otelgotest", testRunner)
       .withDirectory(".", inputs.source, owner: testOwner)
       .withDirectory(".", inputs.testData, owner: testOwner)
@@ -1825,7 +1820,6 @@ type GoModule {
       # version-matched one on PATH, which newer SDKs find by themselves, while
       # older ones only read _EXPERIMENTAL_DAGGER_CLI_BIN.
       .withEnvVariable("_EXPERIMENTAL_DAGGER_CLI_BIN", "/dev/.dagger/dagger")
-    env.bind(prepared)
   }
 
   # The test binaries of the module-relative package directories dirs that
@@ -2049,12 +2043,22 @@ type GoModule {
     if (tested.length > 0 and binaries.length == 0 and moduleGoFiles(inputs).length == 0) {
       raise "no packages to test"
     }
-    let environments = executionEnvs(ws, lib.scan(ws, test: true), "test", dirs)
+    let environments = environmentSpecs(lib.scan(ws, test: true), "test")
     # Every package's exec runs at once, as go test runs packages in
     # parallel: one file from each, merged and synced.
     let ran = {
+      # Share the unbound container only. A package's services must never
+      # reach its siblings. A module with only custom runtimes skips it.
+      let shared: Container = null
       binaries.filter { b => b.file != null }.reduce(directory) { out, binary =>
-        let env = testEnvFrom(inputs, environmentFor(environments, packagePath(binary.directory)))
+        let dir = packagePath(binary.directory)
+        let spec = environments.get(dir)
+        if (shared == null and (spec == null or spec!.container == "")) {
+          shared = prepareTestContainer(inputs, null)
+        }
+        let env = if (spec == null) { shared! } else {
+          testEnvFrom(inputs, environmentFor(ws, dir, spec), shared)
+        }
         let done = packageTestEnv(env, binary)
           .withExec(packageTestArgs(env, inputs, binary, false, []), daggerInDaggerNewSession: true)
           .withNewFile("/dagger-go-test/ran", "")
@@ -2918,6 +2922,17 @@ type GoGenerateInputs {
   let version: String!
   let failure: String
   let directories: [GoExecutionEnv!]!
+}
+
+type GoEnvironmentSpec {
+  let container: String!
+  let services: [GoServiceSpec!]!
+  let failure: String!
+}
+
+type GoServiceSpec {
+  let name: String!
+  let address: String!
 }
 
 type GoServiceBinding {
