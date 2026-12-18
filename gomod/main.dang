@@ -111,7 +111,8 @@ type Gomod {
 
   A linter's configuration applies to the directory it sits in and everything
   below, so that directory is the natural unit to lint, whatever Go modules it
-  happens to cross.
+  happens to cross. With includeUnconfigured, each module that owns Go
+  packages outside all configured projects also roots a project.
 
   `select` takes a tool's selection patterns, as `Module.selected` reads them.
   Roots they leave out are dropped before their Go modules are worked out,
@@ -125,32 +126,80 @@ type Gomod {
     include: [String!]! = [],
     exclude: [String!]! = [],
     select: [String!]! = [],
+    includeUnconfigured: Boolean! = false,
   ): [String!]! {
-    ws
+    let configured = ws
       .findRoots(markers: markers)
       .map { root => workspaceRootPath(ws, root) }
       .uniq
       .filter { root => at(root).selected(select) }
       .filter { root => pathIncluded(ws, root, include, exclude) }
       .filter { root => projectScopes(ws, root, markers).length > 0 }
+    if (includeUnconfigured) {
+      configured + modules(ws, include, exclude)
+        .filter { mod => mod.selected(select) }
+        .filter { mod =>
+          hasUnconfiguredPackages(ws, mod, markerRoots(ws, mod.path, markers))
+        }
+        .map { mod => mod.path }
+    } else {
+      configured
+    }
+  }
+
+  # Include enclosing and nested markers even outside the cwd or selection.
+  let markerRoots(ws: Workspace!, root: String!, markers: [String!]!): [String!]! {
+    ws
+      .findRoots(start: absolute(root), markers: markers)
+      .map { dir => workspaceRootPath(ws, dir) }
+  }
+
+  let hasUnconfiguredPackages(ws: Workspace!, mod: Module!, roots: [String!]!): Boolean! {
+    let files = mod.goFiles ?? mod.unsortedOwnFiles(ws, "*.go")
+    files.any { file =>
+      # Go's ./... includes a package named vendor but skips packages below it.
+      mod.relative(file).split("/").dropLast(2).contains("vendor") == false
+        and roots.any { root => within(file, root) } == false
+    }
   }
 
   """
-  The project root containing a workspace path: the nearest directory at or
-  above it that holds one of `markers`.
+  By default, the nearest directory at or above the path holding one of
+  `markers`, even if it covers no Go modules. With includeUnconfigured,
+  return the nearest configured or unconfigured project with Go coverage,
+  regardless of selection.
   """
-  projectRoot(ws: Workspace!, path: String!, markers: [String!]!): String! {
-    let found = markers
+  projectRoot(
+    ws: Workspace!,
+    path: String!,
+    markers: [String!]!,
+    includeUnconfigured: Boolean! = false,
+  ): String! {
+    let root = projectRootUp(ws, path, markers, includeUnconfigured)
+    if (root == "") {
+      raise "no project found containing path: " + path + " (looked for " + markers.join(", ") + ")"
+    } else {
+      root
+    }
+  }
+
+  let projectRootUp(ws: Workspace!, path: String!, markers: [String!]!, includeUnconfigured: Boolean!): String! {
+    let names = if (includeUnconfigured) { markers + ["go.mod"] } else { markers }
+    let found = names
       .map { name => ws.findUp(name, absolute(path)) }
       .filter { file => file != null }
       .map { file => parentPath(file ?? "") }
     let nearest = found.reduce("") { deepest, dir =>
       if (deepest == "" or depth(dir) > depth(deepest)) { dir } else { deepest }
     }
-    if (nearest == "") {
-      raise "no project found containing path: " + path + " (looked for " + markers.join(", ") + ")"
-    } else {
+    if (nearest == "" or includeUnconfigured == false) {
       nearest
+    } else if (projectScopes(ws, nearest, markers, includeUnconfigured: true).length > 0) {
+      nearest
+    } else if (nearest == ".") {
+      ""
+    } else {
+      projectRootUp(ws, parentPath(nearest), markers, includeUnconfigured)
     }
   }
 
@@ -161,15 +210,35 @@ type Gomod {
   project root sits between them and claims it. A module enclosing the root is
   covered from the root down. Nested project roots inside a covered part are
   left to their own projects, so no package is linted under two
-  configurations.
+  configurations. An unconfigured project covers only its own module.
   """
-  projectScopes(ws: Workspace!, root: String!, markers: [String!]!): [GoScope!]! {
+  projectScopes(
+    ws: Workspace!,
+    root: String!,
+    markers: [String!]!,
+    includeUnconfigured: Boolean! = false,
+  ): [GoScope!]! {
     let project = normalize(root)
+    let roots = markerRoots(ws, project, markers)
+    let nested = roots.filter { dir => within(dir, project) and dir != project }
+    if (includeUnconfigured and roots.contains(project) == false) {
+      let mod = at(project)
+      let file = ws.findUp("go.mod", absolute(project))
+      if (file != null
+        and parentPath(file) == project
+        and mod.declaresModule(ws)
+        and hasUnconfiguredPackages(ws, mod, roots)) {
+        [GoScope(module: project, path: project, skip: (nested + mod.nestedRoots(ws)).uniq)]
+      } else {
+        []
+      }
+    } else {
+      configuredScopes(ws, project, nested)
+    }
+  }
+
+  let configuredScopes(ws: Workspace!, project: String!, nested: [String!]!): [GoScope!]! {
     let start = absolute(project)
-    let nested = ws
-      .findRoots(start: start, markers: markers)
-      .map { dir => workspaceRootPath(ws, dir) }
-      .filter { dir => within(dir, project) and dir != project }
     let none: [String!]! = []
     let enclosing = ws.findUp("go.mod", start)
     let enclosingRoots = if (enclosing == null) { none } else { [parentPath(enclosing ?? "")] }

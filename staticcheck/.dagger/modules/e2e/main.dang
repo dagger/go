@@ -82,6 +82,388 @@ type E2e {
     null
   }
 
+  let expectLintFailure(check: Check!, message: String!): Void {
+    let failure = {
+      run(check)
+      "unexpected success"
+    } rescue {
+      err: Error! => err.message
+    }
+    assert(failure.contains("exit code: 1"), message + ": " + failure)
+    null
+  }
+
+  let brokenPackage: String! = "package example\nimport \"regexp\"\nfunc Broken() *regexp.Regexp { return regexp.MustCompile(\"[\") }\n"
+
+  """
+  Opt-in lookup skips configurations with no Go coverage. Default lookup
+  still stops at the nearest configuration.
+  """
+  emptyConfigurationCheck: Void @check {
+    let ws = directory
+      .withNewFile("group/staticcheck.conf", "")
+      .withNewFile("group/lib/go.mod", "module example.com/lib\n\ngo 1.26.0\n")
+      .withNewFile("group/lib/lib.go", brokenPackage)
+      .withNewFile("group/notes/staticcheck.conf", "")
+      .withNewFile("docs/staticcheck.conf", "")
+      .asWorkspace
+    let notes = "group/notes"
+    assert(staticcheck.project(ws, notes).path == notes, "default lookup skipped the nearest configuration")
+    let off = staticcheck(includeUnconfigured: false)
+    assert(off.project(ws, notes).path == notes, "false skipped the nearest configuration")
+
+    let tool = staticcheck(includeUnconfigured: true)
+    let keys = tool.projects(ws).keys
+    assert(keys == ["group"], "unexpected configured projects: " + keys.join(", "))
+    let project = tool.project(ws, notes)
+    assert(keys.contains(project.path), "lookup returned an unlisted project: " + project.path)
+    assert(project.modules(ws) == ["group/lib"], "lookup missed the enclosing project's module")
+    expectLintFailure(project.lint(ws), "lookup missed the diagnostic in group/lib")
+
+    let missing = { tool.project(ws, "docs").path } rescue {
+      err: Error! => err.message
+    }
+    assert(missing.contains("no project found"), "lookup accepted an empty configuration with no enclosing project")
+    null
+  }
+
+  let hugo: Directory! {
+    directory
+      .withNewFile("go.mod", "module example.com/hugo\n\ngo 1.26.0\n")
+      .withNewFile("main.go", "package example\n")
+      .withNewFile("tpl/internal/go_templates/staticcheck.conf", "checks = [\"none\"]\n")
+      .withNewFile("tpl/internal/go_templates/main.go", brokenPackage)
+  }
+
+  """
+  In a workspace without configuration, each module is a separate opt-in
+  project. The outer project's lint must leave the failing child alone.
+  """
+  unconfiguredModulesCheck: Void @check {
+    let ws = directory
+      .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.26.0\n")
+      .withNewFile("app/pkg/app.go", "package app\n")
+      .withNewFile("app/lib/go.mod", "module example.com/lib\n\ngo 1.26.0\n")
+      .withNewFile("app/lib/pkg/lib.go", brokenPackage)
+      .asWorkspace
+    assert(staticcheck.projects(ws).keys.length == 0, "installation enabled lint without a config")
+    let off = staticcheck(includeUnconfigured: false)
+    assert(off.projects(ws).keys.length == 0, "false enabled lint without a config")
+    let missing = { off.project(ws, "app/pkg").path } rescue {
+      err: Error! => err.message
+    }
+    assert(missing.contains("no project found"), "lookup found an unconfigured project without opt-in")
+
+    let tool = staticcheck(includeUnconfigured: true)
+    let projects = tool.projects(ws)
+    let keys = projects.keys
+    assert(
+      keys.length == 2 and keys.contains("app") and keys.contains("app/lib"),
+      "wrong modules: " + keys.join(", "),
+    )
+    assert(tool.project(ws, "app/pkg").path == "app", "lookup missed the unconfigured module")
+    assert(tool.project(ws, "app/lib/pkg").path == "app/lib", "lookup missed the nested module")
+    keys.map { key =>
+      let project = projects.get(key: key)
+      assert(project.path == key and project.modules(ws) == [key], "wrong coverage for " + key)
+    }
+    run(projects.get(key: "app").lint(ws))
+    expectLintFailure(projects.get(key: "app/lib").lint(ws), "the nested module escaped lint")
+    assert(tool.projects(ws, include: ["app/pkg/**"]).keys == ["app"], "include missed the outer project")
+    assert(tool.projects(ws, exclude: ["app/lib/**"]).keys == ["app"], "exclude kept the child project")
+    let selected = staticcheck(includeUnconfigured: true, lint: ["!app/lib"])
+    assert(selected.projects(ws).keys == ["app"], "the excluded module was listed")
+    let skipped = selected.projects(ws, includeSkipped: true)
+    assert(
+      skipped.keys.contains("app/lib") and skipped.get(key: "app/lib").skipLint,
+      "lost the skipped module",
+    )
+    run(skipped.get(key: "app/lib").lint(ws))
+    null
+  }
+
+  """
+  Go includes a package directly in a directory named vendor.
+  """
+  vendorPackageCheck: Void @check {
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/app\n\ngo 1.26.0\n")
+      .withNewFile("cmd/vendor/main.go", brokenPackage)
+      .asWorkspace
+    let tool = staticcheck(includeUnconfigured: true)
+    let projects = tool.projects(ws)
+    assert(projects.keys == ["."], "missing the module containing cmd/vendor")
+    assert(tool.project(ws, "cmd/vendor").path == ".", "lookup missed the module containing cmd/vendor")
+    let root = projects.get(key: ".")
+    assert(root.modules(ws) == ["."], "the project lost its module")
+    expectLintFailure(root.lint(ws), "lint missed cmd/vendor")
+    null
+  }
+
+  """
+  A parent configuration covers both modules. A separate module with all
+  its packages under a nested configuration needs only the nested project.
+  """
+  configuredCoverageCheck: Void @check {
+    let ws = directory
+      .withNewFile("group/staticcheck.conf", "checks = [\"inherit\", \"-SA1000\"]\n")
+      .withNewFile("group/a/go.mod", "module example.com/a\n\ngo 1.26.0\n")
+      .withNewFile("group/a/a.go", "package a\n")
+      .withNewFile("group/b/go.mod", "module example.com/b\n\ngo 1.26.0\n")
+      .withNewFile("group/b/b.go", "package b\n")
+      .withNewFile("group/b/sub/staticcheck.conf", "checks = [\"inherit\"]\n")
+      .withNewFile("group/b/sub/sub.go", brokenPackage)
+      .withNewFile("other/go.mod", "module example.com/other\n\ngo 1.26.0\n")
+      .withNewFile("other/pkg/staticcheck.conf", "checks = [\"none\"]\n")
+      .withNewFile("other/pkg/other.go", brokenPackage)
+      .asWorkspace
+    let tool = staticcheck(includeUnconfigured: true)
+    let projects = tool.projects(ws)
+    let keys = projects.keys
+    assert(
+      keys.length == 3 and keys.contains("group") and keys.contains("group/b/sub") and keys.contains("other/pkg"),
+      "wrong configured projects: " + keys.join(", "),
+    )
+    let configured = staticcheck.projects(ws)
+    assert(configured.keys.length == keys.length, "opt-in changed the number of configured projects")
+    keys.map { key =>
+      assert(
+        projects.get(key: key).modules(ws) == configured.get(key: key).modules(ws),
+        "opt-in changed module coverage for " + key,
+      )
+    }
+    let group = projects.get(key: "group").modules(ws)
+    assert(
+      group.length == 2 and group.contains("group/a") and group.contains("group/b"),
+      "incomplete group coverage",
+    )
+    assert(projects.get(key: "other/pkg").modules(ws) == ["other"], "missing the module above its config")
+    assert(tool.project(ws, "group/a").path == "group", "a module shadowed its parent configuration")
+    let missing = { tool.project(ws, "other").path } rescue {
+      err: Error! => err.message
+    }
+    assert(missing.contains("no project found"), "lookup invented a project without uncovered packages")
+    lintProjects(tool, ws, keys)
+    null
+  }
+
+  """
+  Excluding a failing configured project leaves its packages unlinted.
+  """
+  skippedConfigurationCheck: Void @check {
+    let nested = "tpl/internal/go_templates"
+    let ws = hugo.withNewFile(nested + "/staticcheck.conf", "checks = [\"SA1000\"]\n").asWorkspace
+    let enabled = staticcheck(includeUnconfigured: true)
+    expectLintFailure(enabled.project(ws, nested).lint(ws), "the configured project did not lint its packages")
+
+    let selected = staticcheck(includeUnconfigured: true, lint: ["!" + nested])
+    let roots = selected.projects(ws)
+    assert(roots.keys == ["."], "excluding the subtree changed the root selection")
+    assert(selected.project(ws, nested).path == nested, "lookup passed over the skipped configuration")
+    assert(selected.project(ws, nested).skipLint, "the configured subtree was not skipped")
+    run(selected.projects(ws, includeSkipped: true).get(key: nested).lint(ws))
+    run(roots.get(key: ".").lint(ws))
+    null
+  }
+
+  """
+  A diagnostic outside a configured subtree fails only the opted-in module.
+  The same diagnostic inside the subtree stays disabled.
+  """
+  unconfiguredLintCheck: Void @check {
+    let nested = "tpl/internal/go_templates"
+    let ws = hugo.withNewFile("main.go", brokenPackage).asWorkspace
+    let off = staticcheck(includeUnconfigured: false)
+    assert(off.projects(ws).keys == [nested], "a descendant config enabled the root")
+    lintProjects(off, ws, off.projects(ws).keys)
+
+    let tool = staticcheck(includeUnconfigured: true)
+    let projects = tool.projects(ws)
+    let keys = projects.keys
+    assert(keys.length == 2 and keys.contains(".") and keys.contains(nested), "wrong project roots: " + keys.join(", "))
+    assert(tool.project(ws, "tpl/internal").path == ".", "missing the root project above the nested config")
+    assert(tool.project(ws, nested).path == nested, "lookup ignored the nested config")
+    assert(projects.get(key: ".").modules(ws) == ["."], "the root project lost its module")
+    assert(projects.get(key: nested).modules(ws) == ["."], "the nested project lost its enclosing module")
+    expectLintFailure(projects.get(key: ".").lint(ws), "lint did not reject the root package")
+
+    let fixed = hugo.asWorkspace
+    assert(tool.projects(fixed).keys.length == 2, "fixing the root changed project discovery")
+    lintProjects(tool, fixed, keys)
+    let configs = [nested + "/staticcheck.conf"]
+    assert(fixed.glob("**/staticcheck.conf") == configs, "unexpected workspace configuration")
+    assert(
+      tool.module(fixed, ".").source(fixed).glob("**/staticcheck.conf") == configs,
+      "unexpected lint configuration",
+    )
+    null
+  }
+
+  let plainReport(text: String!): String! {
+    text.replaceMatches(`\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))`, with: "")
+  }
+
+  let lintReportMatches(report: String!, project: String!, exitCode: Int!, listing: String! = ""): Boolean! {
+    let failed = exitCode == 1
+    let tally = if (failed) { "✘ 1 failed" } else { "✔ 1 passed" }
+    let failure: Regexp! = `^(    )?✘ (.+) [0-9][0-9.dhm]*s ERROR$`
+    let success: Regexp! = `^(    )?✔ (.+) [0-9][0-9.dhm]*s OK$`
+    let row = if (failed) { failure } else { success }
+    let text = plainReport(report).replaceMatches("== CHECKS ==", with: "CHECKS")
+    let sections = ("\n" + text).split("\nCHECKS ")
+    let cliError = text.match(`(?im)^error:|unknown flag:|failed to load module`) != null
+    if (sections.length != 2 or cliError) {
+      false
+    } else {
+      let section = sections[1]!.replaceMatches(`(?s)\n\n(== )?[A-Z].*`, with: "")
+      let lines = section.split("\n")
+      let grouped = section.contains("\n  CHECKS ")
+      # renderCheckNode indents children four spaces. Failure details are
+      # two spaces below the item, even when a step also ends in ERROR.
+      let rows = lines.filter { line =>
+        line.match(`^ +CHECKS |^[✔✘◐?] `) != null or (grouped and line.match(`^    [✔✘◐?] `) != null)
+      }.map { line =>
+        line.replaceMatches(row, with: "$1$2").replaceMatches(`^  CHECKS +`, with: "")
+      }
+      let key = "staticcheck-project=" + project
+      let uri = "dag://?check=lint&" + key
+      let short = [key, "staticcheck-project=\"" + project + "\""]
+      let selected = if (grouped) {
+        let group = rows[0] ?? ""
+        rows == ["staticcheck/projects/lint", tally, "    " + uri] or (
+          group.match(`^[A-Za-z_][A-Za-z_0-9]*\.lint$`) != null
+            and short.any { label => rows == [group, tally, "    " + label] }
+        )
+      } else {
+        let address = plainReport(listing).trimSpace
+          .replaceMatches(`^dag://#[A-Za-z_][A-Za-z_0-9]*\.lint&`, with: "dag://?check=lint&")
+        rows == [uri] or (rows.length == 1 and short.contains(rows[0]!) and address == uri)
+      }
+      let diagnostic = section.match(`(?m)^ *[┃│|]? *main\.go:[0-9]+:[0-9]+: .*\(SA1000\) *$`) != null
+      let otherError = lines.any { line =>
+        line.trimSpace.hasPrefix("! ") and (failed == false or line.match(`(exit code:? 1|\(SA1000\)) *$`) == null)
+      }
+      lines[0]!.trimSpace == tally and selected and diagnostic == failed and otherError == false
+    }
+  }
+
+  let selectedLint(client: Container!, project: String!, exitCode: Int!): Void {
+    let args = ["/dev/.dagger/dagger", "--progress=report", "check", "--generated=false", "--staticcheck-project=" + project]
+    let result = client.withExec(args, expect: ANY, daggerInDaggerNewSession: true)
+    let report = result.stdout + "\n" + result.stderr
+    # Only a short, ungrouped row has no check name in the report itself.
+    let listing = if (plainReport(report).match(`(?m)^[✔✘] staticcheck-project=`) != null) {
+      let links = client.withExec(args + ["-la", "-f=link"], expect: ANY, daggerInDaggerNewSession: true)
+      assert(links.exitCode == 0, "could not list selected checks:\n" + links.stdout + links.stderr + "\n" + report)
+      links.stdout
+    } else { "" }
+    assert(
+      result.exitCode == exitCode and lintReportMatches(report, project, exitCode, listing),
+      `expected only lint for ${project} (exit ${exitCode}), got exit ${result.exitCode}:` + "\n" + report + listing,
+    )
+    null
+  }
+
+  """
+  Selection must identify just one lint, even when its command and error
+  repeat the project label under the check.
+  """
+  selectionReportCheck: Void @check {
+    let nested = "tpl/internal/go_templates"
+    # Captured from the two beta.32 nested CLI runs. Only the inline shell
+    # script in the failed step title is abbreviated.
+    let details = "      ✘ withExec sh -c '...' go-packages ./... tpl/internal/go_templates staticcheck 0.1s ERROR\n"
+      + "      ┃ main.go:3:58: error parsing regexp: missing closing ]: `[` (SA1000)\n      ! exit code: 1\n"
+    let uri = "CHECKS  ✘ 1 failed\n✘ staticcheck/projects/lint 0.7s ERROR\n  CHECKS  ✘ 1 failed\n"
+      + "    ✘ dag://?check=lint&staticcheck-project=. 0.7s ERROR\n" + details
+    let passed = "CHECKS  ✔ 1 passed\n✔ staticcheck/projects/lint 1.0s OK\n  CHECKS  ✔ 1 passed\n"
+      + "    ✔ dag://?check=lint&staticcheck-project=tpl/internal/go_templates 1.0s OK\n"
+
+    # Simulated from dagger/dagger 5de1a103 renderCheckNode and SpanLabel.
+    let short = "== CHECKS ==  ✘ 1 failed\n✘ Example.lint 3m36s ERROR\n  == CHECKS ==  ✘ 1 failed\n"
+      + "    ✘ staticcheck-project=. 3m36s ERROR\n" + details
+    let ok = "== CHECKS ==  ✔ 1 passed\n✔ Example.lint 1.0s OK\n  == CHECKS ==  ✔ 1 passed\n"
+      + "    ✔ staticcheck-project=tpl/internal/go_templates 1.0s OK\n"
+
+    [uri, short].map { report =>
+      assert(lintReportMatches(report, ".", 1), "rejected root lint:\n" + report)
+      let repeated = report + "      ✘ staticcheck-project=. 3m36s ERROR\n      ┃ ✘ staticcheck-project=. 3m36s ERROR\n" + details
+      assert(lintReportMatches(repeated, ".", 1), "counted failure details as checks:\n" + repeated)
+      let invalid = [
+        report.replaceMatches(`(?m)^    ✘ .*\n`, with: ""),
+        report.replaceMatches(`project=\.`, with: "project=./other"),
+        report + "    ✔ staticcheck-project=other 0.5s OK\n",
+        report + "✘ another 0.5s ERROR\n",
+        report + "      ! connection lost\n",
+        report.replaceMatches(`^.*\n`, with: ""),
+        report.replaceMatches(`^([^\n]+)\n`, with: "$1  ✔ 1 passed\n"),
+        report.replaceMatches(`(?m)^(  .*CHECKS.*)1 failed`, with: "$1 2 failed"),
+        report.replaceMatches(`(?m)^✘ (.*) ERROR$`, with: "✔ $1 OK"),
+        report.replaceMatches("1 failed", with: "1 failed  ◐ 1 running"),
+        report.replaceMatches("1 failed", with: "1 failed  ? 1 not reported"),
+        report.replaceMatches(`(?m)^(    ✘ .*s) ERROR$`, with: "$1 OK"),
+        report.replaceMatches(`(?m)^    ✘ `, with: "    ✔ "),
+        report.replaceMatches("SA1000", with: "SA1001"),
+        report.replaceMatches(`main\.go`, with: "tpl/internal/go_templates/main.go"),
+        report.trimSuffix(details) + "      ! exit code: 1\n",
+        "Error: unknown flag: --staticcheck-project\n" + report,
+        "Error: failed to load module staticcheck\n" + report,
+      ]
+      invalid.map { sample =>
+        assert(lintReportMatches(sample, ".", 1) == false, "accepted invalid root result:\n" + sample)
+      }
+    }
+    let color = short.replaceMatches("✘", with: "\u001b[31m✘\u001b[0m")
+    assert(lintReportMatches(color, ".", 1), "ANSI escapes hid the selected lint")
+    let other = short.replaceMatches("Example.lint", with: "Example.test")
+    assert(lintReportMatches(other, ".", 1) == false, "accepted a non-lint matrix")
+    [passed, ok].map { report =>
+      assert(lintReportMatches(report, nested, 0), "rejected nested lint:\n" + report)
+      assert(lintReportMatches(report, ".", 1) == false, "nested lint counted as root lint")
+      let wrong = report.replaceMatches("go_templates", with: "go_templates2")
+      assert(lintReportMatches(wrong, nested, 0) == false, "matched only a prefix of the nested key")
+      assert(lintReportMatches(report + "      ! exit code: 1\n", nested, 0) == false, "ignored a command failure")
+      assert(lintReportMatches(report + "    ✔ other 0.1s OK\n", nested, 0) == false, "ignored an extra passing check")
+    }
+
+    # Simulated flat reports need the lint name in the row or the selected link.
+    let flat = "CHECKS  ✘ 1 failed\n✘ staticcheck-project=. 0.1s ERROR\nmain.go:3:58: invalid regexp (SA1000)\n"
+    let link = "dag://?check=lint&staticcheck-project=."
+    let matrix = "dag://#Example.lint&staticcheck-project=."
+    assert(lintReportMatches(flat, ".", 1, link), "ignored a lint URI")
+    assert(lintReportMatches(flat, ".", 1, matrix), "ignored a lint matrix address")
+    assert(lintReportMatches(flat.replaceMatches(`project=\.`, with: "project=\".\""), ".", 1, matrix), "ignored a quoted key")
+    assert(lintReportMatches(flat.replaceMatches(`staticcheck-project=\.`, with: link), ".", 1), "ignored a flat URI")
+    ["", matrix + "other", link + "\n" + matrix, "dag://#Example.test&staticcheck-project=."].map { listing =>
+      assert(lintReportMatches(flat, ".", 1, listing) == false, "accepted ambiguous selection: " + listing)
+    }
+    assert(lintReportMatches("", nested, 0) == false, "accepted an empty selection")
+    null
+  }
+
+  """
+  Workspace settings expose the root to CLI selection. Only that project
+  reports the invalid regexp.
+  """
+  unconfiguredSelectionCheck(ws: Workspace!): Void @check {
+    let client = container
+      .from("alpine:3.23")
+      .withEnvVariable("NO_COLOR", "1")
+      .withDirectory("/source", ws.directory("/", exclude: [".git"]))
+      # Staticcheck and its ../gomod dependency need a common repository root.
+      .withNewFile("/source/.git/HEAD", "ref: refs/heads/main\n")
+      .withDirectory("/work", hugo.withNewFile("main.go", brokenPackage))
+      .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
+      .withNewFile(
+        "/work/dagger.toml",
+        "[modules.staticcheck]\nsource = \"/source/staticcheck\"\n[modules.staticcheck.settings]\nincludeUnconfigured = true\n",
+      )
+      .withWorkdir("/work")
+    selectedLint(client, ".", exitCode: 1)
+    selectedLint(client, "tpl/internal/go_templates", exitCode: 0)
+    null
+  }
+
   """
   The clean fixture projects pass, and a collection subset checks only its
   own keys.
