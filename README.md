@@ -650,7 +650,7 @@ once, in Dang, rather than twice here.
 The Go changes can be checked with:
 
 ```sh
-dagger check --go-dev
+dagger check -m .dagger/modules/go-dev
 ```
 
 The Go selection checks require the PR 14802 collection API. The linter suites
@@ -661,17 +661,15 @@ suite under a `<tool>-checks` key, which prefixes its checks. Every module needs
 v1.0.0-beta.15 or later, the first release with collections and the
 `Workspace.resolve` that `//go:generate:container` uses.
 
-Use the installed suite's selector to run one suite or name a single check.
-Loading a suite with `-m` changes the workspace entrypoint and can run the
-same suite twice.
+One suite, or one check, at a time:
 
 ```sh
-dagger check --go-dev                  # the root go module
-dagger check --gomod-checks            # the shared library
-dagger check --golangci-lint-checks
-dagger check --staticcheck-checks
+dagger check -m .dagger/modules/go-dev            # the root go module
+dagger check -m gomod/.dagger/modules/e2e         # the shared library
+dagger check -m golangci-lint/.dagger/modules/e2e
+dagger check -m staticcheck/.dagger/modules/e2e
 
-dagger check gomod-checks:scan-check
+dagger check -m gomod/.dagger/modules/e2e scan-check   # or one check by name
 ```
 
 `testdata/` and `fixtures/` hold the modules the suites run against. Several of
@@ -689,8 +687,10 @@ workspace.
 
 Two differences are worth knowing before you switch:
 
-- They lint projects, rooted at each configuration file, rather than Go
-  modules. A repository with no configuration file is not linted at all.
+- By default, both linters root projects at configuration files and skip
+  repositories without one. Staticcheck's `includeUnconfigured` setting also
+  lints Go modules with packages outside configured projects. See the
+  [Staticcheck example](#staticcheck).
 - `skipLint` no longer takes a workspace. It never read one; selection is a
   question about a path.
 - A bare scan no longer implies test inputs. The standalone modules were

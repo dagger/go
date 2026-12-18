@@ -164,9 +164,10 @@ type Gomod {
   }
 
   """
-  The project root containing a workspace path: the nearest directory at or
-  above it that holds one of `markers`, or the nearest unconfigured project
-  when includeUnconfigured is set and no marker applies.
+  By default, the nearest directory at or above the path holding one of
+  `markers`, even if it covers no Go modules. With includeUnconfigured,
+  return the nearest configured or unconfigured project with Go coverage,
+  regardless of selection.
   """
   projectRoot(
     ws: Workspace!,
@@ -174,18 +175,7 @@ type Gomod {
     markers: [String!]!,
     includeUnconfigured: Boolean! = false,
   ): String! {
-    let found = markers
-      .map { name => ws.findUp(name, absolute(path)) }
-      .filter { file => file != null }
-      .map { file => parentPath(file ?? "") }
-    let nearest = found.reduce("") { deepest, dir =>
-      if (deepest == "" or depth(dir) > depth(deepest)) { dir } else { deepest }
-    }
-    let root = if (nearest == "" and includeUnconfigured) {
-      unconfiguredRootUp(ws, path, markers)
-    } else {
-      nearest
-    }
+    let root = projectRootUp(ws, path, markers, includeUnconfigured)
     if (root == "") {
       raise "no project found containing path: " + path + " (looked for " + markers.join(", ") + ")"
     } else {
@@ -193,19 +183,23 @@ type Gomod {
     }
   }
 
-  let unconfiguredRootUp(ws: Workspace!, path: String!, markers: [String!]!): String! {
-    let file = ws.findUp("go.mod", absolute(path))
-    if (file == null) {
+  let projectRootUp(ws: Workspace!, path: String!, markers: [String!]!, includeUnconfigured: Boolean!): String! {
+    let names = if (includeUnconfigured) { markers + ["go.mod"] } else { markers }
+    let found = names
+      .map { name => ws.findUp(name, absolute(path)) }
+      .filter { file => file != null }
+      .map { file => parentPath(file ?? "") }
+    let nearest = found.reduce("") { deepest, dir =>
+      if (deepest == "" or depth(dir) > depth(deepest)) { dir } else { deepest }
+    }
+    if (nearest == "" or includeUnconfigured == false) {
+      nearest
+    } else if (projectScopes(ws, nearest, markers, includeUnconfigured: true).length > 0) {
+      nearest
+    } else if (nearest == ".") {
       ""
     } else {
-      let root = parentPath(file)
-      if (projectScopes(ws, root, markers, includeUnconfigured: true).length > 0) {
-        root
-      } else if (root == ".") {
-        ""
-      } else {
-        unconfiguredRootUp(ws, parentPath(root), markers)
-      }
+      projectRootUp(ws, parentPath(nearest), markers, includeUnconfigured)
     }
   }
 
