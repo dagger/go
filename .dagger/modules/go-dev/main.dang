@@ -3990,6 +3990,45 @@ type GoDev {
     )
   }
 
+  # A failed test runs again in the next session, as a rerun of its failed
+  # check is, and does not replay the failure of the first. The test's message
+  # has the time it ran at: two sessions show different times when it ran
+  # twice, and the same one when the first session's failure was kept.
+  rerunFailedCheck(ws: Workspace!): Void @check {
+    let fixture = directory
+      .withNewFile("m/go.mod", "module example.com/m\n\ngo 1.26.1\n")
+      .withNewFile("m/p/p_test.go", "package p\nimport (\"testing\"; \"time\")\nfunc TestFails(t *testing.T) { t.Fatalf(\"ran at %d\", time.Now().UnixNano()) }\n")
+    let first = failedSession(ws, fixture, "1")
+    let second = failedSession(ws, fixture, "2")
+    let ranFirst = ranAt(first)
+    assert(ranFirst != "", "the failed test's time is not in the first session:\n" + first)
+    assert(ranAt(second) != "", "the failed test's time is not in the second session:\n" + second)
+    assert(ranFirst != ranAt(second), "the failed test did not run again: the second session shows the first one's failure, which ran at " + ranFirst + ":\n" + second)
+    null
+  }
+
+  # The output of one more session of the checks of the fixture, a CLI of
+  # its own: the attempt in its environment makes each its own exec, as the
+  # engine keeps a finished exec whatever its exit status. It fails.
+  let failedSession(ws: Workspace!, fixture: Directory!, attempt: String!): String! {
+    let result = checkClient(ws, fixture, "go", "")
+      .withEnvVariable("ATTEMPT", attempt)
+      .withExec(
+        ["/dev/.dagger/dagger", "--progress=report", "check", "--generated=false", "--go-package=m/p"],
+        expect: ANY,
+        daggerInDaggerNewSession: true,
+      )
+    let output = result.stdout + result.stderr
+    assert(result.exitCode != 0, "the failing test passed:\n" + output)
+    output
+  }
+
+  # What follows "ran at " in the output: the time a test ran at, or none.
+  let ranAt(output: String!): String! {
+    let parts = output.split("ran at ")
+    if (parts.length < 2) { "" } else { parts[1]!.split("\n")[0]!.trimSpace }
+  }
+
   # A package that does not compile fails its own tests, with the compiler's
   # error under them: the report shows the failed build step in place of the
   # check's message. The module's other package still runs.

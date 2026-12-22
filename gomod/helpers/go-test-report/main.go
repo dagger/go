@@ -2,9 +2,14 @@
 // failure message (or an empty passing result) for each selected test check.
 // It also passes the selected tests of a package whose test binary exited 0
 // without printing PASS and without running a test.
+// With -print-failed it also prints the failed results, in a bounded report,
+// and its exit status says whether there were any. With -from-failed it writes
+// the result files from such a report, for a run whose files were lost with its
+// failed exec.
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -15,6 +20,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 const diagnosticLimit = 32 << 10
@@ -206,64 +212,329 @@ func summarize(report io.Reader, selections []selection, exitCode int, stderr io
 	return results, nil
 }
 
-func run() error {
-	reportPath := flag.String("report", "", "go test JSON report")
-	selectionPath := flag.String("selection", "", "selected package/test names")
-	stderrPath := flag.String("stderr", "", "go test stderr")
-	exitCodePath := flag.String("exit-code-file", "", "file holding go test's exit code")
-	output := flag.String("output", "", "result directory")
-	flag.Parse()
-	data, err := os.ReadFile(*selectionPath)
+// printLimit bounds the report -print-failed prints. The engine keeps only the
+// last 100 KiB of a failed exec's stdout, and a report cut at its start does
+// not decode.
+const printLimit = 90 << 10
+
+// omitted ends a failure text that was cut short.
+const omitted = "\n[remaining diagnostics omitted]\n"
+
+// Exit statuses of -print-failed: the results are all passes, some failed, or
+// the report could not be made.
+const (
+	statusPassed = 0
+	statusFailed = 1
+	statusError  = 2
+)
+
+// failedResult is one failed test: its rank among the selected tests, which is
+// the index of its name in their byte order, and its failure. The text is
+// empty when it was dropped to fit the report.
+type failedResult struct {
+	Rank int    `json:"rank"`
+	Text string `json:"text"`
+}
+
+// failedReport is what -print-failed prints, one JSON object. It lists every
+// failed test of the selection, or has Overflow and lists none, so that a
+// reader never takes a failed test for a passed one: Tests selected tests,
+// Count of them failed, Failed in rank order.
+type failedReport struct {
+	Tests    int            `json:"tests"`
+	Count    int            `json:"count"`
+	Overflow bool           `json:"overflow"`
+	Failed   []failedResult `json:"failed"`
+}
+
+func marshalReport(r failedReport) []byte {
+	if r.Failed == nil {
+		r.Failed = []failedResult{}
+	}
+	var out bytes.Buffer
+	encoder := json.NewEncoder(&out)
+	// Failure texts are full of <, > and &, which would grow six-fold.
+	encoder.SetEscapeHTML(false)
+	if err := encoder.Encode(r); err != nil {
+		panic(err) // The types hold nothing that fails to encode.
+	}
+	return bytes.TrimSuffix(out.Bytes(), []byte("\n"))
+}
+
+// encodeFailed is the report of the failed tests among tests selected, at most
+// limit bytes. Every failed rank is in it, and what gives is the text: the
+// texts are cut to the longest length at which the report fits, and dropped
+// when even that is none. When the ranks alone do not fit it has Overflow and
+// no failed test.
+//
+// The texts of thousands of failed tests can add up to hundreds of megabytes,
+// which no candidate report may hold: each candidate counts its raw text, which
+// its encoding is never shorter than, and is dropped before it is built or
+// encoded when that is over what the limit leaves after the ranks.
+func encodeFailed(tests int, failed []failedResult, limit int) []byte {
+	ranks := make([]failedResult, len(failed))
+	for i, f := range failed {
+		ranks[i].Rank = f.Rank
+	}
+	bare := marshalReport(failedReport{Tests: tests, Count: len(failed), Failed: ranks})
+	if len(bare) > limit {
+		return marshalReport(failedReport{Tests: tests, Count: len(failed), Overflow: true})
+	}
+	room := limit - len(bare)
+	// with is the report of the texts cut to cut bytes, or whole for a negative
+	// cut, and whether it fits.
+	with := func(cut int) ([]byte, bool) {
+		shown := make([]failedResult, len(failed))
+		raw := 0
+		for i, f := range failed {
+			if cut >= 0 && len(f.Text) > cut {
+				f.Text = cutText(f.Text, cut)
+			}
+			if raw += len(f.Text); raw > room {
+				return nil, false
+			}
+			shown[i] = f
+		}
+		out := marshalReport(failedReport{Tests: tests, Count: len(failed), Failed: shown})
+		return out, len(out) <= limit
+	}
+	if out, fits := with(-1); fits {
+		return out
+	}
+	longest := 0
+	for _, f := range failed {
+		longest = max(longest, len(f.Text))
+	}
+	// A cut that fits is kept whatever the cuts between do: the report grows
+	// with the cut but for the omission note, which a text that fits whole
+	// does not carry.
+	best := bare
+	for lo, hi := 1, longest; lo <= hi; {
+		mid := (lo + hi) / 2
+		if out, fits := with(mid); fits {
+			best, lo = out, mid+1
+		} else {
+			hi = mid - 1
+		}
+	}
+	return best
+}
+
+// cutText is text cut to at most cut bytes, in whole characters, and ending in
+// the note that it was cut; none of it when cut is 0.
+func cutText(text string, cut int) string {
+	if cut == 0 {
+		return ""
+	}
+	end := cut
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end] + omitted
+}
+
+// printedFailure is one failed test of a report as read back: a rank that is
+// missing is not rank 0.
+type printedFailure struct {
+	Rank *int   `json:"rank"`
+	Text string `json:"text"`
+}
+
+// resultsFromFailed is the result of each of the tests selected in pkg, in rank
+// order, from what a failed test exec left: the report -print-failed printed,
+// the exec's exit code, and the end of its stderr. Each failed test gets its own
+// text, as when the exec passes the results on. A report that does not decode,
+// is for other tests, lists no failed test although the exec failed, counts
+// differently than it lists, or has a rank that is missing, out of range or
+// twice, cannot be relied on: it fails every test with the exit code and the
+// stderr. So does a report that only counts the failed tests, as the one of an
+// overflow does, with a message that says so.
+func resultsFromFailed(pkg string, tests int, printed []byte, exitCode int, stderr string) []string {
+	texts := make([]string, tests)
+	all := func(text string) []string {
+		for i := range texts {
+			texts[i] = text
+		}
+		return texts
+	}
+	unreadable := fmt.Sprintf("the test exec exited %d, and go-test-report's report of the failed tests could not be read\n%s", exitCode, stderr)
+	var report struct {
+		Tests    int                `json:"tests"`
+		Count    int                `json:"count"`
+		Overflow bool               `json:"overflow"`
+		Failed   *[]*printedFailure `json:"failed"`
+	}
+	if err := json.Unmarshal(printed, &report); err != nil || report.Failed == nil || report.Tests != tests {
+		return all(unreadable)
+	}
+	// The exec failed, so a test did: the report of a run with none is not one
+	// to take for a pass.
+	if report.Count < 1 || report.Count > tests {
+		return all(unreadable)
+	}
+	if report.Overflow {
+		return all(fmt.Sprintf("too many failed tests to report: %d of the %d tests of %s failed (the test exec exited %d)", report.Count, report.Tests, pkg, exitCode))
+	}
+	failed := *report.Failed
+	if len(failed) != report.Count {
+		return all(unreadable)
+	}
+	listed := make(map[int]bool, len(failed))
+	for _, f := range failed {
+		if f == nil || f.Rank == nil || *f.Rank < 0 || *f.Rank >= tests || listed[*f.Rank] {
+			return all(unreadable)
+		}
+		listed[*f.Rank] = true
+	}
+	for _, f := range failed {
+		texts[*f.Rank] = f.Text
+		if f.Text == "" {
+			texts[*f.Rank] = "failed; the full output is in the test's log"
+		}
+	}
+	return texts
+}
+
+// writeResult writes the result of the test of the rank, in the package of the
+// index, under output.
+func writeResult(output string, packageIndex, rank int, text string) error {
+	file := filepath.Join(output, fmt.Sprint(packageIndex), fmt.Sprint(rank))
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(file, []byte(text), 0o644)
+}
+
+// fromFailed writes the result files of the one selected package from what its
+// failed test exec left, which is the report -print-failed printed, in the file
+// printedPath. The exec's stderr and exit code are in the files of -stderr and
+// -exit-code-file.
+func fromFailed(printedPath, stderrPath, exitCodePath, output string, selections []selection) error {
+	if len(selections) != 1 {
+		return fmt.Errorf("-from-failed rebuilds the results of one selected package, not %d", len(selections))
+	}
+	printed, err := os.ReadFile(printedPath)
 	if err != nil {
 		return err
 	}
-	var selections []selection
-	if err := json.Unmarshal(data, &selections); err != nil {
-		return err
-	}
-	report, err := os.Open(*reportPath)
-	if err != nil {
-		return err
-	}
-	defer report.Close()
-	stderr, err := os.Open(*stderrPath)
+	stderr, err := os.Open(stderrPath)
 	if err != nil {
 		return err
 	}
 	defer stderr.Close()
-	code, err := os.ReadFile(*exitCodePath)
+	var stderrTail tail
+	if _, err := io.Copy(&stderrTail, stderr); err != nil {
+		return fmt.Errorf("read exec stderr: %w", err)
+	}
+	exitCode, err := readExitCode(exitCodePath)
 	if err != nil {
 		return err
 	}
-	exitCode, err := strconv.Atoi(strings.TrimSpace(string(code)))
-	if err != nil {
-		return fmt.Errorf("read exit code: %w", err)
-	}
-	results, err := summarize(report, selections, exitCode, stderr)
-	if err != nil {
-		return err
-	}
-	// Match the byte-order ranks used by GoTestResults.assertPassed. Identifiers
-	// never enter filesystem paths, including long names and Unicode names.
-	sort.Slice(selections, func(i, j int) bool { return selections[i].Pkg < selections[j].Pkg })
-	for packageIndex, s := range selections {
-		sort.Strings(s.Names)
-		for testIndex, name := range s.Names {
-			file := filepath.Join(*output, fmt.Sprint(packageIndex), fmt.Sprint(testIndex))
-			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
-				return err
-			}
-			if err := os.WriteFile(file, []byte(results[check{s.Pkg, name}]), 0o644); err != nil {
-				return err
-			}
+	s := selections[0]
+	sort.Strings(s.Names)
+	for rank, text := range resultsFromFailed(s.Pkg, len(s.Names), printed, exitCode, stderrTail.String()) {
+		if err := writeResult(output, 0, rank, text); err != nil {
+			return err
 		}
 	}
 	return nil
 }
 
-func main() {
-	if err := run(); err != nil {
-		fmt.Fprintln(os.Stderr, err)
-		os.Exit(1)
+func readExitCode(path string) (int, error) {
+	code, err := os.ReadFile(path)
+	if err != nil {
+		return 0, err
 	}
+	exitCode, err := strconv.Atoi(strings.TrimSpace(string(code)))
+	if err != nil {
+		return 0, fmt.Errorf("read exit code: %w", err)
+	}
+	return exitCode, nil
+}
+
+// run writes the result files and, with -print-failed, prints the report of
+// the failed ones to stdout. It returns the exit status the program should
+// have: with -print-failed, whether any selected test failed. With -from-failed
+// it writes the result files of a package whose test exec failed instead.
+func run(args []string, stdout io.Writer) (int, error) {
+	flags := flag.NewFlagSet("go-test-report", flag.ContinueOnError)
+	reportPath := flags.String("report", "", "go test JSON report")
+	selectionPath := flags.String("selection", "", "selected package/test names")
+	stderrPath := flags.String("stderr", "", "go test stderr")
+	exitCodePath := flags.String("exit-code-file", "", "file holding go test's exit code")
+	output := flags.String("output", "", "result directory")
+	printFailed := flags.Bool("print-failed", false, "print a report of the failed results, for one selected package, and exit 1 when any failed")
+	fromFailedPath := flags.String("from-failed", "", "file holding what -print-failed printed in a failed run: write the results of the one selected package from it, with -stderr and -exit-code-file being those of that run's exec")
+	if err := flags.Parse(args); err != nil {
+		return statusError, err
+	}
+	data, err := os.ReadFile(*selectionPath)
+	if err != nil {
+		return statusError, err
+	}
+	var selections []selection
+	if err := json.Unmarshal(data, &selections); err != nil {
+		return statusError, err
+	}
+	if *fromFailedPath != "" {
+		if err := fromFailed(*fromFailedPath, *stderrPath, *exitCodePath, *output, selections); err != nil {
+			return statusError, err
+		}
+		return statusPassed, nil
+	}
+	if *printFailed && len(selections) != 1 {
+		return statusError, fmt.Errorf("-print-failed reports one selected package, not %d", len(selections))
+	}
+	report, err := os.Open(*reportPath)
+	if err != nil {
+		return statusError, err
+	}
+	defer report.Close()
+	stderr, err := os.Open(*stderrPath)
+	if err != nil {
+		return statusError, err
+	}
+	defer stderr.Close()
+	exitCode, err := readExitCode(*exitCodePath)
+	if err != nil {
+		return statusError, err
+	}
+	results, err := summarize(report, selections, exitCode, stderr)
+	if err != nil {
+		return statusError, err
+	}
+	// Match the byte-order ranks used by GoTestResults.assertPassed. Identifiers
+	// never enter filesystem paths, including long names and Unicode names.
+	sort.Slice(selections, func(i, j int) bool { return selections[i].Pkg < selections[j].Pkg })
+	var failures []failedResult
+	for packageIndex, s := range selections {
+		sort.Strings(s.Names)
+		for testIndex, name := range s.Names {
+			text := results[check{s.Pkg, name}]
+			if err := writeResult(*output, packageIndex, testIndex, text); err != nil {
+				return statusError, err
+			}
+			if text != "" {
+				failures = append(failures, failedResult{testIndex, text})
+			}
+		}
+	}
+	if !*printFailed {
+		return statusPassed, nil
+	}
+	if _, err := stdout.Write(encodeFailed(len(selections[0].Names), failures, printLimit)); err != nil {
+		return statusError, err
+	}
+	if len(failures) > 0 {
+		return statusFailed, nil
+	}
+	return statusPassed, nil
+}
+
+func main() {
+	status, err := run(os.Args[1:], os.Stdout)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+	}
+	os.Exit(status)
 }
