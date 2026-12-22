@@ -175,6 +175,65 @@ func (r *repeatedReader) Read(p []byte) (int, error) {
 	return n, nil
 }
 
+// A package whose test binary exits 0 without printing PASS and without
+// running a test passes its selected tests, as go test passes the package, as
+// one does whose TestMain skips it without calling m.Run. Every other test that
+// did not run fails.
+func TestExitWithoutPass(t *testing.T) {
+	// What otelgotest reports for a binary that exits 0 without printing PASS,
+	// and for one whose m.Run found no test to run: it prints PASS, with the
+	// warning unless -bench or -fuzz is set.
+	exited := []event{
+		{Action: "start", Package: "example.com/p"},
+		{Action: "output", Package: "example.com/p", Output: "ok  \texample.com/p\t0.001s\n"},
+		{Action: "pass", Package: "example.com/p"},
+	}
+	foundNone := []event{
+		{Action: "start", Package: "example.com/p"},
+		{Action: "output", Package: "example.com/p", Output: "testing: warning: no tests to run\n"},
+		{Action: "output", Package: "example.com/p", Output: "PASS\n"},
+		{Action: "output", Package: "example.com/p", Output: "ok  \texample.com/p\t0.001s [no tests to run]\n"},
+		{Action: "pass", Package: "example.com/p"},
+	}
+	foundNoneUnderBench := []event{
+		{Action: "start", Package: "example.com/p"},
+		{Action: "output", Package: "example.com/p", Output: "PASS\n"},
+		{Action: "output", Package: "example.com/p", Output: "ok  \texample.com/p\t0.001s\n"},
+		{Action: "pass", Package: "example.com/p"},
+	}
+	for _, tc := range []struct {
+		name     string
+		events   []event
+		exitCode int
+		want     string // Empty means pass; otherwise the error must contain this text.
+	}{
+		{"exit without PASS", exited, 0, ""},
+		// m.Run returns without output under -list, as the binary does that
+		// exits without it.
+		{"m.Run under -list", exited, 0, ""},
+		{"m.Run found none", foundNone, 0, "TestA did not run"},
+		{"m.Run found none under -bench", foundNoneUnderBench, 0, "TestA did not run"},
+		{"a listed test ran", append([]event{{Action: "pass", Package: "example.com/p", Test: "TestB"}}, exited...), 0, "TestA did not run"},
+		{"an unlisted test ran", append([]event{{Action: "pass", Package: "example.com/p", Test: "TestHidden"}}, exited...), 0, "TestA did not run"},
+		{"nonzero exit", []event{{Action: "fail", Package: "example.com/p"}}, 1, "package failed outside a selected test check"},
+		{"nonzero exit without a failure", exited, 2, "shared test command failed"},
+		// The report go.dang writes for a package with no test binary.
+		{"no test binary", []event{{Action: "start", Package: "example.com/p"}, {Action: "skip", Package: "example.com/p"}}, 0, "TestA did not run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			selected := []selection{{Pkg: "example.com/p", Names: []string{"TestA", "TestB"}}}
+			got, err := summarize(report(tc.events...), selected, tc.exitCode, strings.NewReader(""))
+			if err != nil {
+				t.Fatal(err)
+			}
+			message := got[check{"example.com/p", "TestA"}]
+			if (tc.want == "" && message != "") || !strings.Contains(message, tc.want) {
+				t.Errorf("TestA: got %q, want %q", message, tc.want)
+			}
+		})
+	}
+}
+
 func TestMalformedReportAndCommandFailure(t *testing.T) {
 	selected := []selection{{"example.com/p", []string{"TestOK"}}}
 	if _, err := summarize(strings.NewReader("not JSON"), selected, 1, strings.NewReader("")); err == nil {

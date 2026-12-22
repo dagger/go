@@ -258,9 +258,13 @@ A failed test fails its own check. A package that fails to build fails its selec
 tests. Failed `TestMain` setup or teardown and failures from undiscovered tests
 also fail that package's selected checks. A selected test that did not run
 fails, saying so: one in a package that passed without it, or one after the
-failure that stopped its package, as `-failfast` does. Each package runs its
-own binary, so a failure in one package doesn't stop another's tests. Test
-failure messages include subtest output. Otherwise, passing tests in other
+failure that stopped its package, as `-failfast` does. The exception is a
+package whose test binary exits 0 without printing `PASS` and without running
+a test, as one does whose `TestMain` skips it without calling `m.Run`: `go
+test` passes the package, and so do its selected tests. When `m.Run` is called
+and finds no test to run, they fail. Each package runs its own binary, so a
+failure in one package doesn't stop another's tests. Test failure messages
+include subtest output. Otherwise, passing tests in other
 packages still pass. Logs and test spans belong to the check that starts its
 package's run; the package's other checks share its result.
 
@@ -281,7 +285,9 @@ release unlisted. An example counts only with an output comment, as `go test`
 runs no other.
 `TestMain`, `testdata`, vendored packages and nested modules are left out. A
 selected test that `go test` does not run after all fails, saying so, rather
-than passing. A module outside the `test` selection offers no tests.
+than passing, unless its package's test binary exited 0 without printing `PASS`
+and without running a test, as `go test` passes that package. A module
+outside the `test` selection offers no tests.
 
 `test` on a module is a plain function rather than a check, so that `dagger
 check` does not run the same tests twice.

@@ -1,5 +1,7 @@
 // go-test-report streams a go test -json report once and writes a bounded
 // failure message (or an empty passing result) for each selected test check.
+// It also passes the selected tests of a package whose test binary exited 0
+// without printing PASS and without running a test.
 package main
 
 import (
@@ -67,6 +69,11 @@ type packageResult struct {
 	started, passed, failed, namedFailure, uncheckedTestFailure bool
 	tests                                                       map[string]*testResult
 	log                                                         tail
+
+	// ran is whether any test has an event, exited whether the package passed
+	// by its test binary's exit, not by having no test files, and sawPass
+	// whether the binary printed PASS outside any test.
+	ran, exited, sawPass bool
 }
 
 func summarize(report io.Reader, selections []selection, exitCode int, stderr io.Reader) (map[check]string, error) {
@@ -111,14 +118,19 @@ func summarize(report io.Reader, selections []selection, exitCode int, stderr io
 		}
 		p.started = true
 		p.log.add(e.Output)
+		if e.Test == "" && e.Action == "output" && strings.TrimRight(e.Output, "\r\n") == "PASS" {
+			p.sawPass = true
+		}
 		if e.Action == "fail" {
 			anyFailure = true
 		}
 		if e.Test == "" {
 			p.failed = p.failed || e.Action == "fail"
 			p.passed = p.passed || e.Action == "pass" || e.Action == "skip"
+			p.exited = p.exited || e.Action == "pass"
 			continue
 		}
+		p.ran = true
 		top, _, _ := strings.Cut(e.Test, "/")
 		t := p.tests[top]
 		if e.Action == "fail" {
@@ -145,6 +157,17 @@ func summarize(report io.Reader, selections []selection, exitCode int, stderr io
 	results := make(map[check]string)
 	for _, s := range selections {
 		p := packages[s.Pkg]
+		// testing.M.Run prints PASS on every exit 0, even when it ran no test,
+		// except under -list and in a fuzz worker (testing.go, (*M).Run). A
+		// test binary that exits 0 without printing PASS and without running a
+		// test therefore never called m.Run, as a TestMain does that skips its
+		// package. go test passes that package, so its selected tests pass. A
+		// test that did not run still fails when some other test ran, or when
+		// m.Run was called and found none, with or without -bench or -fuzz.
+		//
+		// Under -list, which a project's GOFLAGS can set, no package prints
+		// PASS, so every package passes, as it does for go test.
+		skipped := exitCode == 0 && p.exited && !p.ran && !p.sawPass
 		for _, name := range s.Names {
 			t := p.tests[name]
 			failure := globalFailure
@@ -155,9 +178,10 @@ func summarize(report io.Reader, selections []selection, exitCode int, stderr io
 				case p.uncheckedTestFailure || (p.failed && !p.namedFailure):
 					failure = fmt.Sprintf("package failed outside a selected test check (go test exit %d)\n%s%s", exitCode, p.log.String(), stderrTail.String())
 				case t.finished:
+				case skipped:
 				case !t.observed && p.passed:
 					// go test left the test out: a build constraint excluded the file
-					// declaring it, or TestMain never called m.Run.
+					// declaring it, or m.Run did not select it.
 					failure = fmt.Sprintf("%s did not run: go test passed %s without it\n%s", name, s.Pkg, p.log.String())
 				case !t.observed && p.failed && p.namedFailure:
 					// -failfast stopped the package at a represented failure before
