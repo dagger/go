@@ -4059,6 +4059,41 @@ type GoDev {
     selectedCheck(ws, fixture, ["--go-module=reporting"], passed: 2)
   }
 
+  # A package whose test binary exits 0 without printing PASS and without
+  # running a test passes its tests, as go test passes the package: skip's two
+  # checks pass, because its TestMain returns, and nomain's does, because an
+  # init exits 0. Every other test that did not run fails, including when
+  # m.Run is called and finds no test: TestRan in partial passes, and the rest
+  # fail.
+  testMainSkipCheck(ws: Workspace!): Void @check {
+    let fixture = directory
+      .withNewFile("testmain/go.mod", "module example.com/testmain\n\ngo 1.26.1\n")
+      .withNewFile("testmain/skip/skip.go", "package skip\n")
+      .withNewFile("testmain/skip/skip_test.go", "package skip_test\nimport \"testing\"\nfunc TestMain(m *testing.M) {}\nfunc TestA(t *testing.T) { t.Fatal(\"ran\") }\nfunc TestB(t *testing.T) { t.Fatal(\"ran\") }\n")
+      # No TestMain at all: an init exits 0.
+      .withNewFile("testmain/nomain/exit_test.go", "package nomain\nimport (\"os\"; \"testing\")\nfunc init() { os.Exit(0) }\nfunc TestNoMain(t *testing.T) {}\n")
+      .withNewFile("testmain/partial/partial_test.go", "package partial\nimport (\"flag\"; \"os\"; \"testing\")\nfunc TestMain(m *testing.M) { flag.Parse(); if err := flag.Set(\"test.skip\", \"TestLeftOut\"); err != nil { panic(err) }; os.Exit(m.Run()) }\nfunc TestRan(t *testing.T) {}\nfunc TestLeftOut(t *testing.T) {}\n")
+      .withNewFile("testmain/nonzero/nonzero_test.go", "package nonzero\nimport (\"os\"; \"testing\")\nfunc TestMain(m *testing.M) { os.Exit(1) }\nfunc TestNonzero(t *testing.T) {}\n")
+      # m.Run is called, and finds no test: it prints its warning and PASS.
+      .withNewFile("testmain/unmatched/unmatched_test.go", "package unmatched\nimport (\"flag\"; \"os\"; \"testing\")\nfunc TestMain(m *testing.M) { flag.Parse(); if err := flag.Set(\"test.run\", \"^$\"); err != nil { panic(err) }; os.Exit(m.Run()) }\nfunc TestUnmatched(t *testing.T) {}\n")
+      # m.Run is called with -test.bench set, and finds no test: it prints no
+      # warning then, but it prints PASS.
+      .withNewFile("testmain/bench/bench_test.go", "package bench\nimport (\"flag\"; \"os\"; \"testing\")\nfunc TestMain(m *testing.M) { flag.Parse(); if err := flag.Set(\"test.run\", \"^$\"); err != nil { panic(err) }; if err := flag.Set(\"test.bench\", \"^$\"); err != nil { panic(err) }; os.Exit(m.Run()) }\nfunc TestBench(t *testing.T) {}\n")
+    selectedCheck(
+      ws,
+      fixture,
+      ["--go-module=testmain"],
+      passed: 4,
+      failed: 4,
+      messages: [
+        "Go tests in testmain/partial: TestLeftOut did not run: go test passed example.com/testmain/partial without it",
+        "Go tests in testmain/nonzero: package failed outside a selected test check",
+        "Go tests in testmain/unmatched: TestUnmatched did not run: go test passed example.com/testmain/unmatched without it",
+        "Go tests in testmain/bench: TestBench did not run: go test passed example.com/testmain/bench without it",
+      ],
+    )
+  }
+
   selectedVendorCheck(ws: Workspace!): Void @check {
     let fixture = directory
       .withNewFile("vendored/go.mod", "module example.com/vendored\n\ngo 1.26.1\n\nrequire example.com/lib v0.0.0\n")
