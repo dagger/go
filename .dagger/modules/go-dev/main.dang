@@ -3488,20 +3488,14 @@ type GoDev {
       generatorsFixture,
       "go",
       "[modules.go.settings]\ngenerate = [\"**\", \"!other\"]\n",
-    ).withExec(["/dev/.dagger/dagger", "--progress=report", "check", "-l", "--all", "-f=cli"], expect: ANY, daggerInDaggerNewSession: true)
+    ).withExec(["/dev/.dagger/dagger", "--progress=report", "check", "-l", "--all", "-f=link"], expect: ANY, daggerInDaggerNewSession: true)
     let output = result.stdout
     assert(result.exitCode == 0, "listing the checks failed:\n" + result.stdout + result.stderr)
-    let stale = output.split("\n")
-      .filter { line => line.contains("staleness check") }
-      .map { line => line.split("#")[0]!.trimSpace }
-    let want = ["api", "broken", "gen", "nested"].map { key => "dagger check --go --go-generator=" + key }
+    let stale = output.split("\n").filter { line => line.contains(".stale") }
+    let want = ["api", "broken", "gen", "nested"].map { key => "dag://#GoGenerator.generate.stale&go-generator=" + key }
     assert(
       stale.length == want.length and want.filter { line => containsPath(stale, line) }.length == want.length,
       "the stale checks were not the generators':\n" + output,
-    )
-    assert(
-      output.split("\n").filter { line => line.contains("--go-package=") and line.contains("staleness") }.length == 0,
-      "a package listed a stale check:\n" + output,
     )
     null
   }

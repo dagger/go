@@ -146,7 +146,7 @@ $ dagger check --go --test --go-package=sdk/go
 $ dagger check --go --test --go-test=TestConnect
 $ dagger check --go --test --go-package=sdk/go --go-test=TestConnect
 $ dagger generate --go --go-generator=sdk/go/internal/gen
-$ dagger check -l --all --go -f=cli     # one line per test, as flags to reuse
+$ dagger check -l --all --go -f=cli     # one ready-to-run command per test
 ```
 
 `--test` alone also selects every other module's check named `test`; `--go`
