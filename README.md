@@ -240,19 +240,29 @@ The package's run streams its JSON report through an indexer once. Each check
 reads one result file, so total report size is independent of `File.contents`
 limits. A test's failure message keeps the last 32 KiB of each diagnostic
 stream and marks truncated output; the full report remains in the package's
-execution container. A package that fails to build gives each of its selected
-tests the build's diagnostic instead.
+execution container when its tests pass. A package that fails to build gives
+each of its selected tests the build's diagnostic instead.
 
 A package whose tests passed is not run again: the engine keeps its run. A
 package with a failing test is run again by the next session that asks for its
 results, such as a rerun of the failed check. The run exits with the test
 binary's status, or with 1 when the binary exited 0 and go-test-report found a
-selected test failed, and the engine keeps no failed exec. The failed run's
-results are read from what it printed, a report of the failed tests that is cut
-to fit, and the results belong to the session. When a package has more failed
-tests than that report can list, every check of the package fails with "too
-many failed tests to report", and with a report that can't be read, with the
-exit status and the end of the stderr.
+selected test failed, and the engine keeps no failed exec, nor its container
+and report. The failed run's results are read from what it printed, a report
+of the failed tests that is cut to fit, so a failure message that was cut
+points to the test's log in the trace for the rest, and the results belong to
+the session. When a package has more failed tests than that report can list,
+every check of the package fails with "too many failed tests to report", and
+with a report that can't be read, with the exit status and the end of the
+stderr.
+
+The engine keeps a passing check by its inputs, as it does any check, whichever
+other checks of its package failed. A rerun after a failure runs the package
+again for the checks that failed, and a check that passed in an earlier run
+keeps that result, whether or not its test passes in the new run. So tests
+whose outcome depends on something outside the check's inputs, such as two tests
+that claim the same resource, can leave every check of a package passed over
+several runs although no run passed them all.
 
 The checks read the filtered package and test collections. Only the packages
 that hold a selected test build and run, so the module's other packages do
@@ -265,8 +275,8 @@ anchored `-run` pattern of its own selected tests; a package with none selected
 out runs whole. A test name in two packages selects both; `--go-package`
 narrows that selection.
 
-A failed test fails its own check. A package that fails to build fails its selected
-tests. Failed `TestMain` setup or teardown and failures from undiscovered tests
+A failed test fails its own check in the run that executes it. A package that
+fails to build fails its selected tests. Failed `TestMain` setup or teardown and failures from undiscovered tests
 also fail that package's selected checks. A selected test that did not run
 fails, saying so: one in a package that passed without it, or one after the
 failure that stopped its package, as `-failfast` does. The exception is a

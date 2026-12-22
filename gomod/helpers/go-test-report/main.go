@@ -264,33 +264,42 @@ func marshalReport(r failedReport) []byte {
 // encodeFailed is the report of the failed tests among tests selected, at most
 // limit bytes. Every failed rank is in it, and what gives is the text: the
 // texts are cut to the longest length at which the report fits, and dropped
-// when even that is none. When the ranks alone do not fit, it has Overflow
-// and no failed test.
+// when even that is none. When the ranks alone do not fit it has Overflow and
+// no failed test.
+//
+// The texts of thousands of failed tests can add up to hundreds of megabytes,
+// which no candidate report may hold: each candidate counts its raw text, which
+// its encoding is never shorter than, and is dropped before it is built or
+// encoded when that is over what the limit leaves after the ranks.
 func encodeFailed(tests int, failed []failedResult, limit int) []byte {
-	with := func(cut int) []byte {
+	ranks := make([]failedResult, len(failed))
+	for i, f := range failed {
+		ranks[i].Rank = f.Rank
+	}
+	bare := marshalReport(failedReport{Tests: tests, Count: len(failed), Failed: ranks})
+	if len(bare) > limit {
+		return marshalReport(failedReport{Tests: tests, Count: len(failed), Overflow: true})
+	}
+	room := limit - len(bare)
+	// with is the report of the texts cut to cut bytes, or whole for a negative
+	// cut, and whether it fits.
+	with := func(cut int) ([]byte, bool) {
 		shown := make([]failedResult, len(failed))
+		raw := 0
 		for i, f := range failed {
-			switch {
-			case cut < 0 || len(f.Text) <= cut:
-			case cut == 0:
-				f.Text = ""
-			default:
-				end := cut
-				for end > 0 && !utf8.RuneStart(f.Text[end]) {
-					end--
-				}
-				f.Text = f.Text[:end] + omitted
+			if cut >= 0 && len(f.Text) > cut {
+				f.Text = cutText(f.Text, cut)
+			}
+			if raw += len(f.Text); raw > room {
+				return nil, false
 			}
 			shown[i] = f
 		}
-		return marshalReport(failedReport{Tests: tests, Count: len(failed), Failed: shown})
+		out := marshalReport(failedReport{Tests: tests, Count: len(failed), Failed: shown})
+		return out, len(out) <= limit
 	}
-	if out := with(-1); len(out) <= limit {
+	if out, fits := with(-1); fits {
 		return out
-	}
-	best := with(0)
-	if len(best) > limit {
-		return marshalReport(failedReport{Tests: tests, Count: len(failed), Overflow: true})
 	}
 	longest := 0
 	for _, f := range failed {
@@ -299,9 +308,10 @@ func encodeFailed(tests int, failed []failedResult, limit int) []byte {
 	// A cut that fits is kept whatever the cuts between do: the report grows
 	// with the cut but for the omission note, which a text that fits whole
 	// does not carry.
+	best := bare
 	for lo, hi := 1, longest; lo <= hi; {
 		mid := (lo + hi) / 2
-		if out := with(mid); len(out) <= limit {
+		if out, fits := with(mid); fits {
 			best, lo = out, mid+1
 		} else {
 			hi = mid - 1
@@ -310,13 +320,35 @@ func encodeFailed(tests int, failed []failedResult, limit int) []byte {
 	return best
 }
 
+// cutText is text cut to at most cut bytes, in whole characters, and ending in
+// the note that it was cut; none of it when cut is 0.
+func cutText(text string, cut int) string {
+	if cut == 0 {
+		return ""
+	}
+	end := cut
+	for end > 0 && !utf8.RuneStart(text[end]) {
+		end--
+	}
+	return text[:end] + omitted
+}
+
+// printedFailure is one failed test of a report as read back: a rank that is
+// missing is not rank 0.
+type printedFailure struct {
+	Rank *int   `json:"rank"`
+	Text string `json:"text"`
+}
+
 // resultsFromFailed is the result of each of the tests selected in pkg, in rank
 // order, from what a failed test exec left: the report -print-failed printed,
 // the exec's exit code, and the end of its stderr. Each failed test gets its own
 // text, as when the exec passes the results on. A report that does not decode,
-// is for other tests, or cannot be relied on to list every failed test fails
-// every test with the exit code and the stderr, and so does a report that has
-// only the count of the failed tests.
+// is for other tests, lists no failed test although the exec failed, counts
+// differently than it lists, or has a rank that is missing, out of range or
+// twice, cannot be relied on: it fails every test with the exit code and the
+// stderr. So does a report that only counts the failed tests, as the one of an
+// overflow does, with a message that says so.
 func resultsFromFailed(pkg string, tests int, printed []byte, exitCode int, stderr string) []string {
 	texts := make([]string, tests)
 	all := func(text string) []string {
@@ -327,12 +359,17 @@ func resultsFromFailed(pkg string, tests int, printed []byte, exitCode int, stde
 	}
 	unreadable := fmt.Sprintf("the test exec exited %d, and go-test-report's report of the failed tests could not be read\n%s", exitCode, stderr)
 	var report struct {
-		Tests    int             `json:"tests"`
-		Count    int             `json:"count"`
-		Overflow bool            `json:"overflow"`
-		Failed   *[]failedResult `json:"failed"`
+		Tests    int                `json:"tests"`
+		Count    int                `json:"count"`
+		Overflow bool               `json:"overflow"`
+		Failed   *[]*printedFailure `json:"failed"`
 	}
 	if err := json.Unmarshal(printed, &report); err != nil || report.Failed == nil || report.Tests != tests {
+		return all(unreadable)
+	}
+	// The exec failed, so a test did: the report of a run with none is not one
+	// to take for a pass.
+	if report.Count < 1 || report.Count > tests {
 		return all(unreadable)
 	}
 	if report.Overflow {
@@ -344,15 +381,15 @@ func resultsFromFailed(pkg string, tests int, printed []byte, exitCode int, stde
 	}
 	listed := make(map[int]bool, len(failed))
 	for _, f := range failed {
-		if f.Rank < 0 || f.Rank >= tests || listed[f.Rank] {
+		if f == nil || f.Rank == nil || *f.Rank < 0 || *f.Rank >= tests || listed[*f.Rank] {
 			return all(unreadable)
 		}
-		listed[f.Rank] = true
+		listed[*f.Rank] = true
 	}
 	for _, f := range failed {
-		texts[f.Rank] = f.Text
+		texts[*f.Rank] = f.Text
 		if f.Text == "" {
-			texts[f.Rank] = "failed; the full output is in the test's log"
+			texts[*f.Rank] = "failed; the full output is in the test's log"
 		}
 	}
 	return texts

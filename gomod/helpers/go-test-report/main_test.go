@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -282,8 +283,10 @@ func TestEncodeFailedWithinLimit(t *testing.T) {
 }
 
 // Texts that do not fit shrink until the report does, and every failed test
-// stays in it, whichever the cut: 1,659 failures, as many tests as the largest
-// package measured has, sharing a long text, are each listed with a text.
+// stays in it, whichever the cut. 1,659 failures, as many tests as the largest
+// package measured has, take 38 KiB for their ranks alone, and a cut text takes
+// its prefix and a 36-byte note on top of that, so a text of any length
+// does not fit for that many, where for 1,000 failures it does.
 func TestEncodeFailedCutsTexts(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -291,8 +294,9 @@ func TestEncodeFailedCutsTexts(t *testing.T) {
 		wantTexts bool
 	}{
 		{"few long texts", failures(30, strings.Repeat("assertion failed: é\n", 4000)), true},
+		{"1000 sharing a text of 200 bytes", failures(1000, strings.Repeat("y", 200)), true},
 		{"1659 sharing a long text", failures(1659, strings.Repeat("x", 3*diagnosticLimit)), false},
-		{"1659 sharing a short text", failures(1659, strings.Repeat("y", 60)), true},
+		{"1659 sharing a text of 60 bytes", failures(1659, strings.Repeat("y", 60)), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			out := encodeFailed(len(tc.failed)+5, tc.failed, printLimit)
@@ -325,27 +329,48 @@ func TestEncodeFailedCutsTexts(t *testing.T) {
 	}
 }
 
-// The ranks themselves have a bound: past it the report says so and lists no
-// test, which a reader must not take for a pass.
-func TestEncodeFailedOverflow(t *testing.T) {
-	largest := 0
-	for n := 1000; n <= 20000; n += 100 {
-		report := decodeReport(t, encodeFailed(n, failures(n, "failed"), printLimit))
-		if !report.Overflow {
-			largest = n
-			if len(report.Failed) != n {
-				t.Fatalf("%d failed tests, %d listed", n, len(report.Failed))
+// The texts of thousands of failed tests add up to more than a process should
+// hold twice, and the report of them is built without encoding them: a shared
+// 96 KiB diagnostic of control bytes, which JSON writes six times as long,
+// for 1,000 failed tests, and the same for 4,500, which overflow, are reported
+// for a few megabytes of allocation, not a few hundred.
+func TestEncodeFailedLargeSharedText(t *testing.T) {
+	text := strings.Repeat("\x01", 3*diagnosticLimit)
+	for _, tc := range []struct {
+		name     string
+		n        int
+		overflow bool
+	}{{"1000 tests", 1000, false}, {"4500 tests", 4500, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			failed := failures(tc.n, text)
+			var before, after runtime.MemStats
+			runtime.ReadMemStats(&before)
+			out := encodeFailed(tc.n, failed, printLimit)
+			runtime.ReadMemStats(&after)
+			const budget = 16 << 20
+			if allocated := after.TotalAlloc - before.TotalAlloc; allocated > budget {
+				t.Fatalf("encoding allocated %d MiB, want under %d MiB", allocated>>20, budget>>20)
 			}
-			continue
-		}
-		if report.Count != n || report.Tests != n || len(report.Failed) != 0 {
-			t.Fatalf("overflow report %+v does not count the %d failed tests", report, n)
-		}
+			report := decodeReport(t, out)
+			if len(out) > printLimit || report.Overflow != tc.overflow || report.Count != tc.n || (!tc.overflow && len(report.Failed) != tc.n) {
+				t.Fatalf("report of %d bytes, overflow %v, %d listed", len(out), report.Overflow, len(report.Failed))
+			}
+		})
 	}
-	if largest < 3000 || largest > 5000 {
-		t.Fatalf("the ranks of %d failed tests fit, want a bound of a few thousand", largest)
+}
+
+// The ranks themselves have a bound, a little under 3,900 failed tests: below
+// it every failed test is listed, past it the report says so and lists none,
+// which a reader must not take for a pass.
+func TestEncodeFailedOverflow(t *testing.T) {
+	report := decodeReport(t, encodeFailed(3800, failures(3800, "failed"), printLimit))
+	if report.Overflow || len(report.Failed) != 3800 {
+		t.Fatalf("3,800 failed tests: overflow %v, %d listed", report.Overflow, len(report.Failed))
 	}
-	t.Logf("every failed rank is listed up to about %d failed tests in one package", largest)
+	report = decodeReport(t, encodeFailed(3900, failures(3900, "failed"), printLimit))
+	if !report.Overflow || report.Count != 3900 || report.Tests != 3900 || len(report.Failed) != 0 {
+		t.Fatalf("3,900 failed tests: %+v does not count them and list none", report)
+	}
 	if out := encodeFailed(500, failures(500, "failed"), 100); len(out) > 200 || !decodeReport(t, out).Overflow {
 		t.Fatalf("overflow report is not small: %s", out)
 	}
@@ -446,7 +471,12 @@ func TestResultsFromFailed(t *testing.T) {
 	}{
 		{"failed tests have their own texts", printed(failedReport{Tests: 4, Count: 2, Failed: []failedResult{{1, "TestB failed\nboom"}, {3, ""}}}),
 			[]string{"", "TestB failed\nboom", "", "failed; the full output is in the test's log"}},
-		{"no failed test", printed(failedReport{Tests: 4}), []string{"", "", "", ""}},
+		{"no failed test", printed(failedReport{Tests: 4}), repeat(4, unreadable)},
+		{"a failed test with no rank", []byte(`{"tests":4,"count":1,"overflow":false,"failed":[{"text":"TestB failed"}]}`), repeat(4, unreadable)},
+		{"a null failed test", []byte(`{"tests":4,"count":1,"overflow":false,"failed":[null]}`), repeat(4, unreadable)},
+		{"no list of failed tests", []byte(`{"tests":4,"count":1,"overflow":false}`), repeat(4, unreadable)},
+		{"overflow of no failed test", printed(failedReport{Tests: 4, Overflow: true}), repeat(4, unreadable)},
+		{"more failed tests than tests", printed(failedReport{Tests: 4, Count: 5, Overflow: true}), repeat(4, unreadable)},
 		{"overflow", printed(failedReport{Tests: 4, Count: 4, Overflow: true}),
 			repeat(4, "too many failed tests to report: 4 of the 4 tests of example.com/p failed (the test exec exited 2)")},
 		{"nothing printed", nil, repeat(4, unreadable)},
