@@ -644,6 +644,33 @@ type GoDev {
   }
 
   """
+  Use each module's toolchain for the build and its binary's flags for the
+  run. A passing package with no reported tests must fail this check.
+  """
+  olderToolchainsCheck: Void @check {
+    let versions = ["1.15", "1.17", "1.19", "1.27"]
+    let ws = versions.reduce(directory) { files, v =>
+      files
+        .withNewFile(v + "/go.mod", "module example.com/repro" + v + "\n\ngo " + v + "\n")
+        .withNewFile(v + "/repro_test.go", "package repro\nimport (\n\t\"runtime\"\n\t\"strings\"\n\t\"testing\"\n)\nfunc TestOK(t *testing.T) { if !strings.HasPrefix(runtime.Version(), \"go" + v + ".\") { t.Fatal(runtime.Version()) } }\n")
+    }.asWorkspace
+    let tool = go(test: ["**"])
+    versions.map { v => ranTests(tool, ws, v, v, ["TestOK"]) }
+
+    let broken = directory
+      .withNewFile("go.mod", "module example.com/broken\n\ngo 1.15\n")
+      .withNewFile("broken_test.go", "package broken\nimport \"testing\"\nfunc TestBroken(t *testing.T) { missingFunction() }\n")
+      .asWorkspace
+    let failure = {
+      ranTests(tool, broken, ".", ".", ["TestBroken"])
+      "no failure"
+    } rescue {
+      err: Error => err.message
+    }
+    assert(failure.contains("missingFunction"), "missing compiler diagnostic: " + failure)
+  }
+
+  """
   A nested module's directives must not affect its parent module's source mount.
   """
   nestedModuleDirectiveCheck(ws: Workspace!): Void @check {

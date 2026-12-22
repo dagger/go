@@ -35,6 +35,8 @@
 ["","oci-sha",["docker.io/library/alpine:3.23"],"sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"]
 ["","oci-sha",["docker.io/library/busybox:1.37.0"],"sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"]
 ["","oci-sha",["docker.io/library/busybox:1.38.0"],"sha256:a46257e06c82ad85242d0d38077d0a52d9896389ca60a1a59d3463db586e5fa4"]
+["","oci-sha",["docker.io/library/golang:1.15-alpine"],"sha256:b58c367d52e46cdedc25ec9cd74cadb14ad65e8db75b25e5ec117cdb227aa264"]
+["","oci-sha",["docker.io/library/golang:1.19-alpine"],"sha256:0ec0646e208ea58e5d29e558e39f2e59fccf39b7bda306cb53bbaff91919eca5"]
 ["","oci-sha",["docker.io/library/golang:1.24-alpine"],"sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191"]
 ["","oci-sha",["docker.io/library/golang:1.25-alpine"],"sha256:1ae0735f00daffa3aaf1363a5184c0d2dc55c78e3db4ec70241cdac97bf84b59"]
 ["","oci-sha",["docker.io/library/golang:1.25.0-alpine"],"sha256:f18a072054848d87a8077455f0ac8a25886f2397f88bfdd222d6fafbb5bba440"]
