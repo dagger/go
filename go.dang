@@ -981,8 +981,12 @@ type GoPackage {
   Results of this package's selected tests, from one run of them: one file per
   test, by its rank among them, empty when it passed, and otherwise its
   failure. The package must have selected tests.
+
+  Scoped to the session: when a test fails, its run fails the call that the
+  engine would keep and share across sessions, and these results are read
+  back from that failure. Kept past the session, they would replay it.
   """
-  testResults: Directory! {
+  testResults: Directory! @cache(policy: FunctionCachePolicy.PER_SESSION) {
     tests.module.selectedTestResults(tests.inputs!, testDirs, tests, tests.directory)
   }
 
@@ -2224,9 +2228,13 @@ type GoModule {
     } else {
       let env = testEnvFrom(inputs, environment)
       let selection = JSON.encode([{{pkg: tests.pkg, names: tests.names}}])
-      # A package whose test files are all for other platforms has no test
-      # binary, and go test -json reports it as having no test files.
-      let executed = if (binary.file == null) {
+      if (binary.file == null) {
+        # A package whose test files are all for other platforms has no test
+        # binary, and go test -json reports it as having no test files. No
+        # test runs, so none can fail: go-test-report makes the results in one
+        # plain exec, which the engine keeps.
+        # Only post-processing needs to create files under /. The test command
+        # of a package with a binary retains the custom base's configured user.
         env
           .withNewFile(
             "/go-test-report.json",
@@ -2236,35 +2244,83 @@ type GoModule {
           )
           .withNewFile("/go-test-stderr.log", "")
           .withNewFile("/go-test-exit-code", "0")
+          .withUser("0:0")
+          .withFile("/usr/local/bin/go-test-report", testReportHelper)
+          .withNewFile("/go-test-selection.json", selection)
+          .withExec([
+            "/usr/local/bin/go-test-report",
+            "--report", "/go-test-report.json",
+            "--stderr", "/go-test-stderr.log",
+            "--selection", "/go-test-selection.json",
+            "--exit-code-file", "/go-test-exit-code",
+            "--output", "/go-test-results",
+          ])
+          .directory("/go-test-results/0")
       } else {
-        # The shell records the exit status for the report, so the exec is
-        # the same whether the tests pass or fail.
+        # One exec runs the test binary, whose report goes to a file, and
+        # go-test-report on that report, and exits nonzero when any check of
+        # the package fails: with the binary's status when that is nonzero,
+        # and with go-test-report's, 1, when the binary exited 0 and a test
+        # still failed, as a selected test that never ran does.
+        # The engine keeps a successful exec, and so a package whose tests
+        # passed is not run again, but does not keep a failed one, so a
+        # failure is not replayed: the next session runs the tests again.
+        # go-test-report prints what a failed exec's error holds, which the
+        # engine cuts to its last 100 KiB: only the failed results, and bounded.
         # The files are made first, writable by the test's user, who may not
         # be root and cannot create files under /.
-        ["/go-test-report.json", "/go-test-stderr.log", "/go-test-exit-code"].reduce(packageTestEnv(env, binary)) { ctr, file =>
-          ctr.withNewFile(file, "", permissions: 438)
-        }.withExec(
-          ["sh", "-c", "\"$@\" > /go-test-report.json 2> /go-test-stderr.log; echo $? > /go-test-exit-code", "sh"]
-            + packageTestArgs(env, inputs, binary, true, run),
+        let report = "/usr/local/bin/go-test-report --report /go-test-report.json --stderr /go-test-stderr.log --selection /go-test-selection.json --exit-code-file /go-test-exit-code --output /go-test-results --print-failed"
+        let script = "\"$@\" > /go-test-report.json 2> /go-test-stderr.log; code=$?; echo $code > /go-test-exit-code; " + report + "; reported=$?; if [ $code -ne 0 ]; then exit $code; fi; exit $reported"
+        let prepared = ["/go-test-report.json", "/go-test-stderr.log", "/go-test-exit-code"].reduce(
+          packageTestEnv(env, binary)
+            .withFile("/usr/local/bin/go-test-report", testReportHelper, permissions: 493)
+            .withNewFile("/go-test-selection.json", selection)
+            .withDirectory("/go-test-results", directory.withNewFile(".keep", ""), inheritOwner: true)
+        ) { ctr, file => ctr.withNewFile(file, "", permissions: 438) }
+        let ran = prepared.withExec(
+          ["sh", "-c", script, "sh"] + packageTestArgs(env, inputs, binary, true, run),
           daggerInDaggerNewSession: true,
         )
+        let results = {
+          ran.directory("/go-test-results/0").sync
+        } rescue {
+          err: GraphQLError! => {
+            let failed = JSON.decode(err.extensions) :: {{exitCode: Int!, stdout: String!, stderr: String!}}!
+            failedResults(env, selection, failed.exitCode, failed.stdout, failed.stderr)
+          }
+        }
+        results
       }
-      # Only post-processing needs to create files under /. The test command
-      # above retains the custom base's configured user.
-      executed
-        .withUser("0:0")
-        .withFile("/usr/local/bin/go-test-report", testReportHelper)
-        .withNewFile("/go-test-selection.json", selection)
-        .withExec([
-          "/usr/local/bin/go-test-report",
-          "--report", "/go-test-report.json",
-          "--stderr", "/go-test-stderr.log",
-          "--selection", "/go-test-selection.json",
-          "--exit-code-file", "/go-test-exit-code",
-          "--output", "/go-test-results",
-        ])
-        .directory("/go-test-results/0")
     }
+  }
+
+  # A package's results from the failure of its test exec, whose error holds
+  # what it printed: go-test-report's report of the failed results, and what
+  # its stderr ended with. The exec's files were lost with it, so one exec
+  # of go-test-report writes them again from the report, a file for each test
+  # by rank, as when the exec succeeds. It runs on this path alone, and makes
+  # the files whatever the number of tests: a package of thousands of failing
+  # tests has no chain of calls to build, one for each. A report that can't be
+  # read fails every test of the package, with the exit status and the end of
+  # the stderr: returned, not raised, so that the checks of the package share
+  # the one run, as a raised call is not shared within the session.
+  let failedResults(env: Container!, selection: String!, exitCode: Int!, stdout: String!, stderr: String!): Directory! {
+    env
+      .withUser("0:0")
+      .withFile("/usr/local/bin/go-test-report", testReportHelper, permissions: 493)
+      .withNewFile("/go-test-selection.json", selection)
+      .withNewFile("/go-test-failed-report.json", stdout)
+      .withNewFile("/go-test-stderr.log", stderr)
+      .withNewFile("/go-test-exit-code", `${exitCode}`)
+      .withExec([
+        "/usr/local/bin/go-test-report",
+        "--from-failed", "/go-test-failed-report.json",
+        "--stderr", "/go-test-stderr.log",
+        "--selection", "/go-test-selection.json",
+        "--exit-code-file", "/go-test-exit-code",
+        "--output", "/go-test-results",
+      ])
+      .directory("/go-test-results/0")
   }
 
   # Main packages are found by searching the source, like test names, so

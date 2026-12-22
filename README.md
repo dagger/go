@@ -243,6 +243,17 @@ stream and marks truncated output; the full report remains in the package's
 execution container. A package that fails to build gives each of its selected
 tests the build's diagnostic instead.
 
+A package whose tests passed is not run again: the engine keeps its run. A
+package with a failing test is run again by the next session that asks for its
+results, such as a rerun of the failed check. The run exits with the test
+binary's status, or with 1 when the binary exited 0 and go-test-report found a
+selected test failed, and the engine keeps no failed exec. The failed run's
+results are read from what it printed, a report of the failed tests that is cut
+to fit, and the results belong to the session. When a package has more failed
+tests than that report can list, every check of the package fails with "too
+many failed tests to report", and with a report that can't be read, with the
+exit status and the end of the stderr.
+
 The checks read the filtered package and test collections. Only the packages
 that hold a selected test build and run, so the module's other packages do
 not. Their test binaries are normally built together in one call for the
