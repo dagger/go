@@ -3489,9 +3489,10 @@ type GoDev {
       "go",
       "[modules.go.settings]\ngenerate = [\"**\", \"!other\"]\n",
     ).withExec(["/dev/.dagger/dagger", "--progress=report", "check", "-l", "--all", "-f=link"], expect: ANY, daggerInDaggerNewSession: true)
-    let output = result.stdout
-    assert(result.exitCode == 0, "listing the checks failed:\n" + result.stdout + result.stderr)
-    let stale = output.split("\n").filter { line => line.contains(".stale") }
+    let stdout = result.stdout
+    let output = "stdout:\n" + stdout + "\nstderr:\n" + result.stderr
+    assert(result.exitCode == 0, "listing the checks failed:\n" + output)
+    let stale = stdout.split("\n").filter { line => line.split("&")[0]!.hasSuffix(".stale") }
     let want = ["api", "broken", "gen", "nested"].map { key => "dag://#GoGenerator.generate.stale&go-generator=" + key }
     assert(
       stale.length == want.length and want.filter { line => containsPath(stale, line) }.length == want.length,
