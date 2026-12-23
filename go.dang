@@ -1089,12 +1089,6 @@ type GoArchiveBuilds {
   manifestSource: Directory!
 
   """
-  Go's own tools the builds run, built by its toolchain for every machine an
-  engine runs on: pack.
-  """
-  tools: Directory!
-
-  """
   gomod's go-includes helper, for the engine's platform.
   """
   helper: Container!
@@ -1848,6 +1842,8 @@ type GoModule {
       pkgs: dirs.map { dir => packageArg(dir) },
       downloads: tool.downloads,
       sharedImports: tool.sharedImports,
+      # These binaries are only run, so they are linked as go test links.
+      toRun: true,
     )
   }
 
@@ -2835,7 +2831,6 @@ type GoModule {
         tool: gomod.gohdr,
         manifestTool: gomod.writeManifest,
         manifestSource: gomod.writeManifestSource,
-        tools: cache.tools,
         helper: gomod.includesHelper,
         helperBinary: gomod.includesHelperBinary(platform ?? gomod.hostPlatform),
       )

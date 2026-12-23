@@ -15,10 +15,6 @@ import (
 	"dagger/gobuild/internal/dagger"
 )
 
-// toolsDir is where package execs that need it find the pack tool, which
-// the go command runs in-process.
-const toolsDir = "/gobuild/tools"
-
 // scriptPath is where a package's exec reads its script.
 const scriptPath = "/gobuild/build.sh"
 
@@ -34,7 +30,6 @@ type node struct {
 	CompileDeps []string `json:"compileDeps,omitempty"`
 	SrcFiles    []string `json:"srcFiles,omitempty"`
 	ModFiles    []string `json:"modFiles,omitempty"`
-	Tools       bool     `json:"tools,omitempty"`
 	// SrcNonGo is set when the package also reads every file in the
 	// source that isn't Go (block.srcNonGo).
 	SrcNonGo bool `json:"srcNonGo,omitempty"`
@@ -73,7 +68,6 @@ func toNode(b *block, blocks map[string]*block, conc string) *node {
 	if b.isLink {
 		n.CompileDeps = b.compileDeps()
 	}
-	n.Tools = strings.Contains(n.Script, toolsDir+"/")
 	n.Gohdr = strings.Contains(n.Script, hdrBin+" ")
 	return n
 }
@@ -110,8 +104,7 @@ type walker struct {
 	// output is declared for.
 	platform string
 	// hdr is gohdr, for every machine an engine runs on (Gobuild's gohdr).
-	hdr   *dagger.Directory
-	tools *dagger.Directory
+	hdr *dagger.Directory
 	// mods is the module cache's modules, each on its own.
 	mods  *modules
 	roots roots
@@ -249,9 +242,6 @@ func (w *walker) walk(ctx context.Context, nodes map[string]*node, done map[stri
 			}
 			if n.Link && len(linkFiles) > 0 {
 				ctr = ctr.WithMountedFiles("/work/linklib", linkFiles)
-			}
-			if n.Tools {
-				ctr = ctr.WithMountedDirectory(toolsDir, w.tools, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true})
 			}
 			if n.Gohdr {
 				ctr = ctr.WithMountedDirectory(hdrDir, w.hdr, dagger.ContainerWithMountedDirectoryOpts{ReadOnly: true})

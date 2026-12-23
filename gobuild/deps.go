@@ -42,8 +42,6 @@ func (m *Gobuild) Dependencies(
 	ctx context.Context,
 	// The container each package's exec runs in.
 	base *dagger.Container,
-	// Go's pack, for every machine an engine runs on.
-	tools *dagger.Directory,
 	// The platform the packages are compiled for, which their builds are
 	// declared for.
 	platform string,
@@ -97,7 +95,7 @@ func (m *Gobuild) Dependencies(
 		close(r.linkDone)
 		done[name] = r
 	}
-	w := &walker{base: base, platform: platform, hdr: m.Gohdr, tools: tools, mods: mods, roots: roots{Mod: modRoot},
+	w := &walker{base: base, platform: platform, hdr: m.Gohdr, mods: mods, roots: roots{Mod: modRoot},
 		heights: nodeHeights(nodes)}
 	results, err := w.walk(ctx, nodes, done)
 	if err != nil {
@@ -336,7 +334,7 @@ func (b *build) dependencyCall(ctx context.Context, w *walker, pkgs []*node, lay
 	if err != nil {
 		return nil, err
 	}
-	return self.Connect().Gobuild(b.toolImage, b.hdr, b.vcsImage).Dependencies(w.base, w.tools, w.platform, b.roots.Mod, names, dirs, file,
+	return self.Connect().Gobuild(b.toolImage, b.hdr, b.vcsImage).Dependencies(w.base, w.platform, b.roots.Mod, names, dirs, file,
 		self.GobuildDependenciesOpts{ImportedNames: importedNames, Imported: imported}), nil
 }
 

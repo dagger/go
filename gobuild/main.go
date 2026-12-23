@@ -265,9 +265,14 @@ func (m *Gobuild) TestBinaries(
 	// own, as for Binary.
 	// +optional
 	sharedImports []string,
+	// The binaries are only run, as go test runs them, not handed out as
+	// go test -c's: like go test, their links leave out the debug
+	// information and the symbol table (omitDebug).
+	// +optional
+	toRun bool,
 ) (_ *dagger.Directory, rerr error) {
 	defer reportExec(&rerr)
-	return runTests(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, sharedImports)
+	return runTests(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, sharedImports, toRun)
 }
 
 // setMember builds pkg's test binary from the plan of set's, as TestBinary
@@ -304,11 +309,14 @@ func failurePath(rel string) string {
 }
 
 // runTests builds pkgs' test binaries from one plan, as TestBinaries does.
-func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string) (*dagger.Directory, error) {
+func runTests(ctx context.Context, m *Gobuild, base *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, mountPath, workdir string, pkgs, flags, shared []string, toRun bool) (*dagger.Directory, error) {
 	out := core.NewDirectory()
 	t, err := planTestSet(ctx, m, base, image, from, downloads, source, headers, mountPath, workdir, pkgs, flags, shared)
 	if err != nil || t == nil {
 		return out, err
+	}
+	if toRun && !needsBinary(t.b.goflags) {
+		omitDebug(t.blocks, t.links)
 	}
 	results, err := t.walk(ctx, nil, true)
 	if err != nil {
@@ -745,16 +753,13 @@ type ArchiveCache struct {
 	// Each module version the build downloaded (go mod download), with its
 	// plan pack and its zip, in the order of its module cache directory name.
 	Downloads []*dagger.Directory
-	// Go's own tools the build's execs run, built by its toolchain for every
-	// machine an engine runs on: pack, which packages with assembly run.
-	Tools *dagger.Directory
 }
 
 // ArchiveBuilds compiles what Archives compiles, with its arguments, and
 // returns what it read from the cache instead of the export driver's
-// directory: each package's build, each module download, and Go's pack;
-// gohdr and write-manifest are the caller's. A cache that is to have exactly these results, such as the cache an
-// engine image pre-warms, is filled from them.
+// directory: each package's build and each module download; gohdr and
+// write-manifest are the caller's. A cache that is to have exactly these
+// results, such as the cache an engine image pre-warms, is filled from them.
 func (m *Gobuild) ArchiveBuilds(
 	ctx context.Context,
 	// The Go container to build in, as for Binary.
@@ -805,7 +810,7 @@ func (m *Gobuild) ArchiveBuilds(
 	for _, bl := range w.order {
 		dirs = append(dirs, w.results[bl.id].dir)
 	}
-	return &ArchiveCache{Builds: dirs, Downloads: w.build.downloads, Tools: w.build.tools}, nil
+	return &ArchiveCache{Builds: dirs, Downloads: w.build.downloads}, nil
 }
 
 // listFields are the fields of go list's output Archives reads: the
@@ -1035,7 +1040,7 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 	mods.excludeUnread(blocks)
 	heights := heightsOf(blocks, weights)
 	mods.fetch(ctx, blocks, heights)
-	w := &walker{base: b.base, platform: b.target.platform(), hdr: b.hdr, tools: b.tools, mods: mods, roots: b.roots, sources: sources}
+	w := &walker{base: b.base, platform: b.target.platform(), hdr: b.hdr, mods: mods, roots: b.roots, sources: sources}
 	if prepare != nil {
 		if err := prepare(w); err != nil {
 			return nil, err
@@ -1131,7 +1136,6 @@ type build struct {
 	// discover didn't find, by its directory name; nil when the build didn't
 	// download per module.
 	fetch func(name string) (*dagger.File, error)
-	tools *dagger.Directory
 	// hdr is gohdr, for every machine an engine runs on (Gobuild's gohdr).
 	hdr   *dagger.Directory
 	roots roots
@@ -1146,6 +1150,8 @@ type build struct {
 	// shared is the import paths whose packages the dependency call compiles
 	// in calls of their own (sharedImports).
 	shared []string
+	// goflags is base's GOFLAGS, split into its flags.
+	goflags []string
 }
 
 // newBuild prepares a build of the source; pkgDirs are the directories of
@@ -1157,7 +1163,7 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 	// source as the rest of this setup, which it doesn't depend on: it's
 	// made alongside it. An error shows again where the plan mounts it.
 	go planSource(source).Sync(ctx)
-	b, err := setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags, true)
+	b, err := setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -1169,9 +1175,8 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 }
 
 // setup is newBuild without what only a build reads, which Scope doesn't:
-// the plan's view of the source, and with pack unset, building the pack
-// tool.
-func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, pkgDirs []string, tests bool, mountPath, cwd string, flags []string, pack bool) (*build, error) {
+// the plan's view of the source.
+func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, pkgDirs []string, tests bool, mountPath, cwd string, flags []string) (*build, error) {
 	var err error
 	if image != "" {
 		from = core.NewContainer().From(image)
@@ -1286,7 +1291,7 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 	if err := checkFlags(append(append([]string(nil), flags...), envFlags...)); err != nil {
 		return nil, err
 	}
-	b := &build{base: base, src: source, roots: roots{Src: mountPath, Mod: gomodcache, Cwd: cwd}, toolImage: toolImage, vcsImage: m.VcsImage, hdr: hdr}
+	b := &build{base: base, src: source, roots: roots{Src: mountPath, Mod: gomodcache, Cwd: cwd}, toolImage: toolImage, vcsImage: m.VcsImage, hdr: hdr, goflags: envFlags}
 	b.symlinks = sync.OnceValues(func() (map[string][]string, error) { return b.sourceSymlinks(ctx) })
 	// The module cache is made from the build's go.sums: the main module's,
 	// those of a go.work's modules and its go.work.sum, or the alternate
@@ -1416,25 +1421,6 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 	}
 	tags := buildTags(append(append([]string(nil), envFlags...), flags...))
 	b.target = newTarget(goenv, tags)
-	// Built by the build's own toolchain, for every machine an engine runs
-	// on.
-	b.tools = machineTools("pack", b.target.platform(), func(goarch string) *dagger.File {
-		return base.
-			WithEnvVariable("GOOS", "linux").
-			WithEnvVariable("GOARCH", goarch).
-			WithEnvVariable("GOFLAGS", "").
-			WithEnvVariable("GOCACHE", "/gobuild/cache").
-			WithExec([]string{"go", "build", "-o", "/gobuild/pack", "cmd/pack"}, bare).
-			File("/gobuild/pack")
-	})
-	// Go 1.25 and later run "go tool pack" for each package with assembly,
-	// the runtime among them, so a build on them needs pack and its runtime
-	// waits for it there: it's built alongside the rest of the setup
-	// instead, from when the target is known. Earlier Go runs the
-	// toolchain's own pack. An error shows again where it's used.
-	if pack && b.target.goMinor >= 25 {
-		go b.tools.Sync(ctx)
-	}
 	switched, err := first.Directory("/gobuild").Glob(ctx, "switched")
 	if err != nil {
 		return nil, err
@@ -1952,6 +1938,30 @@ func lastFlag(name string, flags, goflags []string) (string, bool) {
 		return v, true
 	}
 	return last(goflags)
+}
+
+// needsBinary reports whether go test, with these GOFLAGS, keeps its test
+// binary's debug information: when the run writes a profile, or keeps the
+// binary with -o (cmd/go/internal/test's testNeedBinary). The binaries gobuild
+// links only to run get no other flags that could ask for either, because go
+// list, which plans them too, takes none of these.
+func needsBinary(goflags []string) bool {
+	last := map[string]string{}
+	for _, f := range goflags {
+		name, value, _ := strings.Cut(strings.TrimLeft(f, "-"), "=")
+		// -cpuprofile and -test.cpuprofile, and the other profiles' two
+		// names, set one value, so the last of either wins.
+		if short := strings.TrimPrefix(name, "test."); strings.HasSuffix(short, "profile") {
+			name = short
+		}
+		last[name] = value
+	}
+	for _, name := range []string{"o", "blockprofile", "cpuprofile", "memprofile", "mutexprofile"} {
+		if last[name] != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // commandLineFlags reports whether go build flags apply to the packages

@@ -22,7 +22,6 @@ type ContainerWithMountedFileOpts = core.ContainerWithMountedFileOpts
 type Directory = core.Directory
 type DirectoryFilterOpts = core.DirectoryFilterOpts
 type DirectoryWithNewDirectoryOpts = core.DirectoryWithNewDirectoryOpts
-type DirectoryWithNewFileOpts = core.DirectoryWithNewFileOpts
 type File = core.File
 type FileExtractOpts = core.FileExtractOpts
 type FileSyncOpts = core.FileSyncOpts
