@@ -1210,6 +1210,28 @@ func flagList(flags []string) string {
 // as a Go double-quoted string. It does not quote all shell metacharacters.
 var rePlanArg = regexp.MustCompile(`"(?:\\.|[^"\\])*"|[^ \t]+`)
 
+// omitDebug builds the test binaries' main packages, the blocks named by
+// links, as go test does when it only runs the binary: compiled with
+// -dwarf=false and linked with -s -w. The flags go ahead of the call's and
+// GOFLAGS' -gcflags and -ldflags, as go test's do, so those still win.
+// Package runtime's tests read their binary's symbols, so go test keeps them
+// for it (cmd/go/internal/test).
+func omitDebug(blocks map[string]*block, links []string) {
+	for _, id := range links {
+		b := blocks[id]
+		if b.importPath == "runtime.test" {
+			continue
+		}
+		for i, l := range b.lines[:b.linkAt-1] {
+			b.lines[i] = reCompile.ReplaceAllString(l, "${1} -dwarf=false ")
+		}
+		l := b.lines[b.linkAt-1]
+		if loc := reImportcfg.FindStringIndex(l); loc != nil {
+			b.lines[b.linkAt-1] = l[:loc[1]] + " -s -w" + l[loc[1]:]
+		}
+	}
+}
+
 // quoteLinkerValues makes -X definitions literal shell arguments. Preserve
 // the rest of the command: it includes the script's own $gohost expansion,
 // and its build ID is replaced with $id after this step.

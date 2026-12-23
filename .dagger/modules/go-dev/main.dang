@@ -790,11 +790,94 @@ type GoDev {
   each of a package set's test binaries, built from one plan of them all, with
   and without -race and the stamp, and with -cover. All of it under Go 1.26
   and Go 1.27.
+
+  The binary a package's tests run in is the one go test links, which has no
+  debug information unless GOFLAGS ask for a profile.
   """
   testBinaryCheck: Void @check {
-    let failures = testBinaryFailures("1.26.1") + testBinaryFailures("1.27.3")
+    let failures = testBinaryFailures("1.26.1") + testBinaryFailures("1.27.3") + runBinaryFailures("1.27.3")
     assert(failures.length == 0, failures.join("\n"))
     null
+  }
+
+  # What testBinaryCheck finds wrong with the binary a package's tests run in,
+  # under Go version: a test compares the binary it runs in, section by
+  # section, with testdata/go-test, the one go test links for it. Sections
+  # that are notes hold the build IDs.
+  let runBinaryFailures(version: String!): [String!]! {
+    let source = directory
+      .withNewFile("go.mod", "module example.com/run\n\ngo " + version + "\n")
+      .withNewFile("lib/lib_test.go", """
+        package lib
+
+        import (
+        	"bytes"
+        	"debug/elf"
+        	"os"
+        	"slices"
+        	"strings"
+        	"testing"
+        )
+
+        func TestLinkedAsGoTest(t *testing.T) {
+        	self, err := os.Executable()
+        	if err != nil {
+        		t.Fatal(err)
+        	}
+        	wantNames, want := sections(t, "testdata/go-test")
+        	names, got := sections(t, self)
+        	if !slices.Equal(names, wantNames) {
+        		t.Fatalf("this binary has sections %v, go test's has %v", names, wantNames)
+        	}
+        	for name, data := range want {
+        		if !bytes.Equal(got[name], data) {
+        			t.Errorf("section %s differs from go test's", name)
+        		}
+        	}
+        }
+
+        func sections(t *testing.T, path string) ([]string, map[string][]byte) {
+        	f, err := elf.Open(path)
+        	if err != nil {
+        		t.Fatal(err)
+        	}
+        	defer f.Close()
+        	var names []string
+        	data := map[string][]byte{}
+        	for _, s := range f.Sections {
+        		names = append(names, s.Name)
+        		if s.Type == elf.SHT_NOBITS || strings.HasPrefix(s.Name, ".note.") {
+        			continue
+        		}
+        		b, err := s.Data()
+        		if err != nil {
+        			t.Fatal(err)
+        		}
+        		data[s.Name] = b
+        	}
+        	return names, data
+        }
+        """)
+    ["", "-cpuprofile=/tmp/cpu.out"].map { goflags =>
+      let base = container
+        .from("golang:" + version + "-alpine")
+        .withEnvVariable("CGO_ENABLED", "0")
+        .withEnvVariable("GOFLAGS", goflags)
+      let linked = base
+        .withDirectory("/src", source)
+        .withWorkdir("/src")
+        .withNewFile("/keep", "#!/bin/sh\ncp \"$1\" /go-test\n", permissions: 493)
+        .withExec(["go", "test", "-vet=off", "-exec", "/keep", "./lib"])
+        .file("/go-test")
+      let ws = source.withFile("lib/testdata/go-test", linked).asWorkspace
+      let outcome = {
+        go(base: base).modules(ws).get(key: ".").packages(ws).get(key: "lib").tests.test(ws)
+        ""
+      } rescue {
+        err: Error => "GOFLAGS=" + goflags + " (Go " + version + "): the binary a test ran in is not go test's: " + err.message
+      }
+      outcome
+    }.filter { failure => failure != "" }
   }
 
   # What testBinaryCheck finds wrong with each test binary under Go version.

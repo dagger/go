@@ -33,44 +33,44 @@ type GobuildArchiveBuildsOpts struct {
 	//
 	// The image base was made from, as for Binary.
 	//
-	Image string // gobuild (../../main.go:764:2)
+	Image string // gobuild (../../main.go:772:2)
 	//
 	// The custom container base was made from, as for Binary.
 	//
-	From *Container // gobuild (../../main.go:767:2)
+	From *Container // gobuild (../../main.go:775:2)
 	//
 	// The module's directory, relative to mountPath.
 	//
 	//
 	// Default: "."
-	Workdir string // gobuild (../../main.go:778:2)
+	Workdir string // gobuild (../../main.go:786:2)
 	//
 	// Flags for go build, as for Binary.
 	//
-	Flags []string // gobuild (../../main.go:781:2)
+	Flags []string // gobuild (../../main.go:789:2)
 	//
 	// Only the packages outside the module.
 	//
-	Dependencies bool // gobuild (../../main.go:784:2)
+	Dependencies bool // gobuild (../../main.go:792:2)
 	//
 	// The container module downloads run with, as for Binary.
 	//
-	Downloads *Container // gobuild (../../main.go:787:2)
+	Downloads *Container // gobuild (../../main.go:795:2)
 	//
 	// The packages whose imports are compiled, as for Archives.
 	//
-	Packages []string // gobuild (../../main.go:790:2)
+	Packages []string // gobuild (../../main.go:798:2)
 	//
 	// With the packages' test variants, as for Archives.
 	//
 	//
 	// Default: true
-	Tests bool // gobuild (../../main.go:793:2)
+	Tests bool // gobuild (../../main.go:801:2)
 	//
 	// Import paths whose packages are compiled in dependency calls of their
 	// own, as for Binary.
 	//
-	SharedImports []string // gobuild (../../main.go:797:2)
+	SharedImports []string // gobuild (../../main.go:805:2)
 }
 
 // ArchiveBuilds compiles what Archives compiles, with its arguments, and
@@ -78,7 +78,7 @@ type GobuildArchiveBuildsOpts struct {
 // directory: each package's build, each module download, and Go's pack;
 // gohdr and write-manifest are the caller's. A cache that is to have exactly these results, such as the cache an
 // engine image pre-warms, is filled from them.
-func (r *Gobuild) ArchiveBuilds(base *Container, source *Directory, headers *File, writeManifest *Directory, mountPath string, opts ...GobuildArchiveBuildsOpts) *GobuildArchiveCache { // gobuild (../../main.go:758:1)
+func (r *Gobuild) ArchiveBuilds(base *Container, source *Directory, headers *File, writeManifest *Directory, mountPath string, opts ...GobuildArchiveBuildsOpts) *GobuildArchiveCache { // gobuild (../../main.go:766:1)
 	assertNotNil("base", base)
 	assertNotNil("source", source)
 	assertNotNil("headers", headers)
@@ -139,47 +139,47 @@ type GobuildArchivesOpts struct {
 	//
 	// The image base was made from, as for Binary.
 	//
-	Image string // gobuild (../../main.go:542:2)
+	Image string // gobuild (../../main.go:550:2)
 	//
 	// The custom container base was made from, as for Binary.
 	//
-	From *Container // gobuild (../../main.go:545:2)
+	From *Container // gobuild (../../main.go:553:2)
 	//
 	// The module's directory, relative to mountPath.
 	//
 	//
 	// Default: "."
-	Workdir string // gobuild (../../main.go:560:2)
+	Workdir string // gobuild (../../main.go:568:2)
 	//
 	// Flags for go build, as for Binary: the build tags among them are the
 	// manifest's.
 	//
-	Flags []string // gobuild (../../main.go:564:2)
+	Flags []string // gobuild (../../main.go:572:2)
 	//
 	// Only the packages outside the module.
 	//
-	Dependencies bool // gobuild (../../main.go:567:2)
+	Dependencies bool // gobuild (../../main.go:575:2)
 	//
 	// The container module downloads run with, as for Binary.
 	//
-	Downloads *Container // gobuild (../../main.go:570:2)
+	Downloads *Container // gobuild (../../main.go:578:2)
 	//
 	// The packages whose imports are archived, as go list patterns from
 	// workdir. Unset, every package of the module.
 	//
-	Packages []string // gobuild (../../main.go:574:2)
+	Packages []string // gobuild (../../main.go:582:2)
 	//
 	// With the packages' test variants and external test packages, and what
 	// they import, as a lint reads them.
 	//
 	//
 	// Default: true
-	Tests bool // gobuild (../../main.go:578:2)
+	Tests bool // gobuild (../../main.go:586:2)
 	//
 	// Import paths whose packages are compiled in dependency calls of their
 	// own, as for Binary.
 	//
-	SharedImports []string // gobuild (../../main.go:582:2)
+	SharedImports []string // gobuild (../../main.go:590:2)
 }
 
 // Archives compiles, one exec per package as Binary builds, every package
@@ -196,7 +196,7 @@ type GobuildArchivesOpts struct {
 // runs no cgo. With dependencies, only the packages of other modules and the
 // standard library: a directory keyed by their content alone, which an edit
 // of the module's own packages leaves as it is.
-func (r *Gobuild) Archives(base *Container, source *Directory, headers *File, writeManifest *Directory, mountPath string, opts ...GobuildArchivesOpts) *Directory { // gobuild (../../main.go:536:1)
+func (r *Gobuild) Archives(base *Container, source *Directory, headers *File, writeManifest *Directory, mountPath string, opts ...GobuildArchivesOpts) *Directory { // gobuild (../../main.go:544:1)
 	assertNotNil("base", base)
 	assertNotNil("source", source)
 	assertNotNil("headers", headers)
@@ -747,6 +747,12 @@ type GobuildTestBinariesOpts struct {
 	// own, as for Binary.
 	//
 	SharedImports []string // gobuild (../../main.go:267:2)
+	//
+	// The binaries are only run, as go test runs them, not handed out as
+	// go test -c's: like go test, their links leave out the debug
+	// information and the symbol table (omitDebug).
+	//
+	ToRun bool // gobuild (../../main.go:272:2)
 }
 
 // TestBinaries builds the test binaries of packages pkgs as go test -c
@@ -798,6 +804,10 @@ func (r *Gobuild) TestBinaries(base *Container, source *Directory, headers *File
 		// `sharedImports` optional argument
 		if !querybuilder.IsZeroValue(opts[i].SharedImports) {
 			q = q.Arg("sharedImports", opts[i].SharedImports)
+		}
+		// `toRun` optional argument
+		if !querybuilder.IsZeroValue(opts[i].ToRun) {
+			q = q.Arg("toRun", opts[i].ToRun)
 		}
 	}
 	q = q.Arg("base", base)
@@ -910,7 +920,7 @@ func (r *Gobuild) AsNode() Node {
 
 // ArchiveCache is what a build reads from the cache that every build of its
 // packages with the same toolchain, flags and go.sum shares.
-type GobuildArchiveCache struct { // gobuild (../../main.go:741:6)
+type GobuildArchiveCache struct { // gobuild (../../main.go:749:6)
 	query *querybuilder.Selection
 	// refetchID is set when this object is built through a field marked
 	// @reevaluate: it fetches its ID on every use, so each use evaluates that
@@ -931,7 +941,7 @@ func (r *GobuildArchiveCache) WithGraphQLQuery(q *querybuilder.Selection) *Gobui
 
 // Each package's build: the directory the package's exec wrote, with its
 // archives, as every build of the package reads it from the cache.
-func (r *GobuildArchiveCache) Builds(ctx context.Context) ([]Directory, error) { // gobuild (../../main.go:744:2)
+func (r *GobuildArchiveCache) Builds(ctx context.Context) ([]Directory, error) { // gobuild (../../main.go:752:2)
 	q := r.query.Select("builds")
 
 	q = q.Select("id")
@@ -964,7 +974,7 @@ func (r *GobuildArchiveCache) Builds(ctx context.Context) ([]Directory, error) {
 
 // Each module version the build downloaded (go mod download), with its
 // plan pack and its zip, in the order of its module cache directory name.
-func (r *GobuildArchiveCache) Downloads(ctx context.Context) ([]Directory, error) { // gobuild (../../main.go:747:2)
+func (r *GobuildArchiveCache) Downloads(ctx context.Context) ([]Directory, error) { // gobuild (../../main.go:755:2)
 	q := r.query.Select("downloads")
 
 	q = q.Select("id")
@@ -1052,7 +1062,7 @@ func (r *GobuildArchiveCache) UnmarshalJSON(bs []byte) error {
 
 // Go's own tools the build's execs run, built by its toolchain for every
 // machine an engine runs on: pack, which packages with assembly run.
-func (r *GobuildArchiveCache) Tools() *Directory { // gobuild (../../main.go:750:2)
+func (r *GobuildArchiveCache) Tools() *Directory { // gobuild (../../main.go:758:2)
 	q := r.query.Select("tools")
 
 	return new(Directory).WithGraphQLQuery(q)

@@ -1848,6 +1848,8 @@ type GoModule {
       pkgs: dirs.map { dir => packageArg(dir) },
       downloads: tool.downloads,
       sharedImports: tool.sharedImports,
+      # These binaries are only run, so they are linked as go test links.
+      toRun: true,
     )
   }
 
