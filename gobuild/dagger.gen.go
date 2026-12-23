@@ -76,11 +76,9 @@ func (r ArchiveCache) MarshalJSON() ([]byte, error) {
 	var concrete struct {
 		Builds    []*dagger.Directory
 		Downloads []*dagger.Directory
-		Tools     *dagger.Directory
 	}
 	concrete.Builds = r.Builds
 	concrete.Downloads = r.Downloads
-	concrete.Tools = r.Tools
 	return json.Marshal(&concrete)
 }
 
@@ -88,7 +86,6 @@ func (r *ArchiveCache) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
 		Builds    []*dagger.Directory
 		Downloads []*dagger.Directory
-		Tools     *dagger.Directory
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
@@ -96,7 +93,6 @@ func (r *ArchiveCache) UnmarshalJSON(bs []byte) error {
 	}
 	r.Builds = concrete.Builds
 	r.Downloads = concrete.Downloads
-	r.Tools = concrete.Tools
 	return nil
 }
 
@@ -564,13 +560,6 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg base", err))
 				}
 			}
-			var tools *core.Directory
-			if inputArgs["tools"] != nil {
-				err = json.Unmarshal([]byte(inputArgs["tools"]), &tools)
-				if err != nil {
-					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg tools", err))
-				}
-			}
 			var platform string
 			if inputArgs["platform"] != nil {
 				err = json.Unmarshal([]byte(inputArgs["platform"]), &platform)
@@ -620,7 +609,7 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg imported", err))
 				}
 			}
-			return (*Gobuild).Dependencies(&parent, ctx, base, tools, platform, modRoot, moduleNames, moduleDirs, packages, importedNames, imported)
+			return (*Gobuild).Dependencies(&parent, ctx, base, platform, modRoot, moduleNames, moduleDirs, packages, importedNames, imported)
 		case "Discover":
 			var parent Gobuild
 			err = json.Unmarshal(parentJSON, &parent)

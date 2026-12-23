@@ -501,12 +501,15 @@ func TestScriptSplitsExportData(t *testing.T) {
 	}
 	export, object := "/work/"+lib.name+"/"+lib.name+".a", "/work/"+lib.name+"/"+lib.name+".link.a"
 	script := lib.script(blocks, soloCompileC)
-	for _, want := range []string{"-linkobj " + object + " -o " + export + " ", "/pack r " + object + " "} {
+	for _, want := range []string{"-linkobj " + object + " -o " + export + " ", gopack(true), "\ngopack " + object + " "} {
 		if !strings.Contains(script, want) {
 			t.Errorf("lib's script lacks %q:\n%s", want, script)
 		}
 	}
 	script = main.script(blocks, soloCompileC)
+	if strings.Contains(script, "gopack") {
+		t.Errorf("the script of a package that doesn't pack has the pack function:\n%s", script)
+	}
 	for _, want := range []string{"packagefile example.com/m/lib=/work/lib/" + lib.name + ".a'", "packagefile example.com/m/lib=/work/linklib/" + lib.name + ".link.a'"} {
 		if !strings.Contains(script, want) {
 			t.Errorf("main's script lacks %q:\n%s", want, script)
@@ -572,6 +575,37 @@ func TestScriptStartHeap(t *testing.T) {
 		s := script("/usr/local/go/pkg/tool/linux_amd64/compile -o $WORK/b001/_pkg_.a -p main" + v + " -pack ./main.go")
 		if strings.Contains(s, "gcstart") {
 			t.Errorf("%q got the flag:\n%s", v, s)
+		}
+	}
+}
+
+// A script's gopack keeps a long name's .syso suffix when the toolchain that
+// compiles the package does, by its compile's own -goversion.
+func TestScriptPackSysoSuffix(t *testing.T) {
+	script := func(goversion string) string {
+		blocks, err := parsePlan(mainLink(
+			"/usr/local/go/pkg/tool/linux_amd64/compile -o $WORK/b001/_pkg_.a -p main"+goversion+" -pack ./main.go",
+			"go tool pack r $WORK/b001/_pkg_.a ./a.syso # internal",
+		), testRoots)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return blocks["b001"].script(blocks, soloCompileC)
+	}
+	for v, keeps := range map[string]bool{
+		" -goversion go1.25.14":                 false,
+		" -goversion go1.26rc1":                 false,
+		" -goversion go1.26.10":                 false,
+		" -goversion go1.26.11":                 true,
+		" -goversion go1.27":                    false,
+		" -goversion go1.27.3":                  false,
+		" -goversion go1.27.4":                  true,
+		" -goversion go1.28rc1":                 true,
+		` -goversion "go1.27.3 X:boringcrypto"`: false,
+		"":                                      true,
+	} {
+		if s := script(v); !strings.Contains(s, "gopack() (") || strings.Contains(s, "*.syso)") != keeps {
+			t.Errorf("%q: want the suffix kept %t:\n%s", v, keeps, s)
 		}
 	}
 }

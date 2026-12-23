@@ -33,52 +33,52 @@ type GobuildArchiveBuildsOpts struct {
 	//
 	// The image base was made from, as for Binary.
 	//
-	Image string // gobuild (../../main.go:772:2)
+	Image string // gobuild (../../main.go:769:2)
 	//
 	// The custom container base was made from, as for Binary.
 	//
-	From *Container // gobuild (../../main.go:775:2)
+	From *Container // gobuild (../../main.go:772:2)
 	//
 	// The module's directory, relative to mountPath.
 	//
 	//
 	// Default: "."
-	Workdir string // gobuild (../../main.go:786:2)
+	Workdir string // gobuild (../../main.go:783:2)
 	//
 	// Flags for go build, as for Binary.
 	//
-	Flags []string // gobuild (../../main.go:789:2)
+	Flags []string // gobuild (../../main.go:786:2)
 	//
 	// Only the packages outside the module.
 	//
-	Dependencies bool // gobuild (../../main.go:792:2)
+	Dependencies bool // gobuild (../../main.go:789:2)
 	//
 	// The container module downloads run with, as for Binary.
 	//
-	Downloads *Container // gobuild (../../main.go:795:2)
+	Downloads *Container // gobuild (../../main.go:792:2)
 	//
 	// The packages whose imports are compiled, as for Archives.
 	//
-	Packages []string // gobuild (../../main.go:798:2)
+	Packages []string // gobuild (../../main.go:795:2)
 	//
 	// With the packages' test variants, as for Archives.
 	//
 	//
 	// Default: true
-	Tests bool // gobuild (../../main.go:801:2)
+	Tests bool // gobuild (../../main.go:798:2)
 	//
 	// Import paths whose packages are compiled in dependency calls of their
 	// own, as for Binary.
 	//
-	SharedImports []string // gobuild (../../main.go:805:2)
+	SharedImports []string // gobuild (../../main.go:802:2)
 }
 
 // ArchiveBuilds compiles what Archives compiles, with its arguments, and
 // returns what it read from the cache instead of the export driver's
-// directory: each package's build, each module download, and Go's pack;
-// gohdr and write-manifest are the caller's. A cache that is to have exactly these results, such as the cache an
-// engine image pre-warms, is filled from them.
-func (r *Gobuild) ArchiveBuilds(base *Container, source *Directory, headers *File, writeManifest *Directory, mountPath string, opts ...GobuildArchiveBuildsOpts) *GobuildArchiveCache { // gobuild (../../main.go:766:1)
+// directory: each package's build and each module download; gohdr and
+// write-manifest are the caller's. A cache that is to have exactly these
+// results, such as the cache an engine image pre-warms, is filled from them.
+func (r *Gobuild) ArchiveBuilds(base *Container, source *Directory, headers *File, writeManifest *Directory, mountPath string, opts ...GobuildArchiveBuildsOpts) *GobuildArchiveCache { // gobuild (../../main.go:763:1)
 	assertNotNil("base", base)
 	assertNotNil("source", source)
 	assertNotNil("headers", headers)
@@ -343,9 +343,9 @@ type GobuildDependenciesOpts struct {
 	// (sharedImports), by stable name, and each one's archive, in the same
 	// order.
 	//
-	ImportedNames []string // gobuild (../../deps.go:64:2)
+	ImportedNames []string // gobuild (../../deps.go:62:2)
 
-	Imported []*File // gobuild (../../deps.go:66:2)
+	Imported []*File // gobuild (../../deps.go:64:2)
 }
 
 // Dependencies builds packages of a build that read none of its source and
@@ -360,9 +360,8 @@ type GobuildDependenciesOpts struct {
 // runs to megabytes, and as a string it would be held in the call's
 // arguments, and in those of every exec that runs the call, on every engine
 // that caches it.
-func (r *Gobuild) Dependencies(base *Container, tools *Directory, platform string, modRoot string, moduleNames []string, moduleDirs []*Directory, packages *File, opts ...GobuildDependenciesOpts) *GobuildDependencyBuilds { // gobuild (../../deps.go:41:1)
+func (r *Gobuild) Dependencies(base *Container, platform string, modRoot string, moduleNames []string, moduleDirs []*Directory, packages *File, opts ...GobuildDependenciesOpts) *GobuildDependencyBuilds { // gobuild (../../deps.go:41:1)
 	assertNotNil("base", base)
-	assertNotNil("tools", tools)
 	assertNotNil("packages", packages)
 	q := r.query.Select("dependencies")
 	for i := len(opts) - 1; i >= 0; i-- {
@@ -376,7 +375,6 @@ func (r *Gobuild) Dependencies(base *Container, tools *Directory, platform strin
 		}
 	}
 	q = q.Arg("base", base)
-	q = q.Arg("tools", tools)
 	q = q.Arg("platform", platform)
 	q = q.Arg("modRoot", modRoot)
 	q = q.Arg("moduleNames", moduleNames)
@@ -517,7 +515,7 @@ func (r *Gobuild) UnmarshalJSON(bs []byte) error {
 // calls it through the engine, so a later build of the same dependencies
 // finds all of their object code in one request, instead of one for each
 // package.
-func (r *Gobuild) LinkObjects(ctx context.Context, dirs []*Directory, files []string) ([]File, error) { // gobuild (../../deps.go:124:1)
+func (r *Gobuild) LinkObjects(ctx context.Context, dirs []*Directory, files []string) ([]File, error) { // gobuild (../../deps.go:122:1)
 	q := r.query.Select("linkObjects")
 	q = q.Arg("dirs", dirs)
 	q = q.Arg("files", files)
@@ -1058,14 +1056,6 @@ func (r *GobuildArchiveCache) UnmarshalJSON(bs []byte) error {
 	}
 	*r = GobuildArchiveCache{query: selectNode(Connect().QueryBuilder(), id, "GobuildArchiveCache")}
 	return nil
-}
-
-// Go's own tools the build's execs run, built by its toolchain for every
-// machine an engine runs on: pack, which packages with assembly run.
-func (r *GobuildArchiveCache) Tools() *Directory { // gobuild (../../main.go:758:2)
-	q := r.query.Select("tools")
-
-	return new(Directory).WithGraphQLQuery(q)
 }
 
 // AsNode returns this GobuildArchiveCache as a Node.

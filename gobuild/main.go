@@ -753,16 +753,13 @@ type ArchiveCache struct {
 	// Each module version the build downloaded (go mod download), with its
 	// plan pack and its zip, in the order of its module cache directory name.
 	Downloads []*dagger.Directory
-	// Go's own tools the build's execs run, built by its toolchain for every
-	// machine an engine runs on: pack, which packages with assembly run.
-	Tools *dagger.Directory
 }
 
 // ArchiveBuilds compiles what Archives compiles, with its arguments, and
 // returns what it read from the cache instead of the export driver's
-// directory: each package's build, each module download, and Go's pack;
-// gohdr and write-manifest are the caller's. A cache that is to have exactly these results, such as the cache an
-// engine image pre-warms, is filled from them.
+// directory: each package's build and each module download; gohdr and
+// write-manifest are the caller's. A cache that is to have exactly these
+// results, such as the cache an engine image pre-warms, is filled from them.
 func (m *Gobuild) ArchiveBuilds(
 	ctx context.Context,
 	// The Go container to build in, as for Binary.
@@ -813,7 +810,7 @@ func (m *Gobuild) ArchiveBuilds(
 	for _, bl := range w.order {
 		dirs = append(dirs, w.results[bl.id].dir)
 	}
-	return &ArchiveCache{Builds: dirs, Downloads: w.build.downloads, Tools: w.build.tools}, nil
+	return &ArchiveCache{Builds: dirs, Downloads: w.build.downloads}, nil
 }
 
 // listFields are the fields of go list's output Archives reads: the
@@ -1043,7 +1040,7 @@ func (b *build) walk(ctx context.Context, blocks map[string]*block, weights map[
 	mods.excludeUnread(blocks)
 	heights := heightsOf(blocks, weights)
 	mods.fetch(ctx, blocks, heights)
-	w := &walker{base: b.base, platform: b.target.platform(), hdr: b.hdr, tools: b.tools, mods: mods, roots: b.roots, sources: sources}
+	w := &walker{base: b.base, platform: b.target.platform(), hdr: b.hdr, mods: mods, roots: b.roots, sources: sources}
 	if prepare != nil {
 		if err := prepare(w); err != nil {
 			return nil, err
@@ -1139,7 +1136,6 @@ type build struct {
 	// discover didn't find, by its directory name; nil when the build didn't
 	// download per module.
 	fetch func(name string) (*dagger.File, error)
-	tools *dagger.Directory
 	// hdr is gohdr, for every machine an engine runs on (Gobuild's gohdr).
 	hdr   *dagger.Directory
 	roots roots
@@ -1167,7 +1163,7 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 	// source as the rest of this setup, which it doesn't depend on: it's
 	// made alongside it. An error shows again where the plan mounts it.
 	go planSource(source).Sync(ctx)
-	b, err := setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags, true)
+	b, err := setup(ctx, m, ctr, image, from, downloads, source, headers, pkgDirs, tests, mountPath, cwd, flags)
 	if err != nil {
 		return nil, err
 	}
@@ -1179,9 +1175,8 @@ func newBuild(ctx context.Context, m *Gobuild, ctr *dagger.Container, image stri
 }
 
 // setup is newBuild without what only a build reads, which Scope doesn't:
-// the plan's view of the source, and with pack unset, building the pack
-// tool.
-func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, pkgDirs []string, tests bool, mountPath, cwd string, flags []string, pack bool) (*build, error) {
+// the plan's view of the source.
+func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string, from, downloads *dagger.Container, source *dagger.Directory, headers *dagger.File, pkgDirs []string, tests bool, mountPath, cwd string, flags []string) (*build, error) {
 	var err error
 	if image != "" {
 		from = core.NewContainer().From(image)
@@ -1426,25 +1421,6 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 	}
 	tags := buildTags(append(append([]string(nil), envFlags...), flags...))
 	b.target = newTarget(goenv, tags)
-	// Built by the build's own toolchain, for every machine an engine runs
-	// on.
-	b.tools = machineTools("pack", b.target.platform(), func(goarch string) *dagger.File {
-		return base.
-			WithEnvVariable("GOOS", "linux").
-			WithEnvVariable("GOARCH", goarch).
-			WithEnvVariable("GOFLAGS", "").
-			WithEnvVariable("GOCACHE", "/gobuild/cache").
-			WithExec([]string{"go", "build", "-o", "/gobuild/pack", "cmd/pack"}, bare).
-			File("/gobuild/pack")
-	})
-	// Go 1.25 and later run "go tool pack" for each package with assembly,
-	// the runtime among them, so a build on them needs pack and its runtime
-	// waits for it there: it's built alongside the rest of the setup
-	// instead, from when the target is known. Earlier Go runs the
-	// toolchain's own pack. An error shows again where it's used.
-	if pack && b.target.goMinor >= 25 {
-		go b.tools.Sync(ctx)
-	}
 	switched, err := first.Directory("/gobuild").Glob(ctx, "switched")
 	if err != nil {
 		return nil, err

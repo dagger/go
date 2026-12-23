@@ -66,7 +66,7 @@ var (
 	reConc        = regexp.MustCompile(`\s-c=\d+`)
 	// A compile's toolchain, from its -goversion: go1.N or go1.N.P, quoted
 	// when the version carries experiments ("go1.26.1-x X:boringcrypto").
-	reGoMinor = regexp.MustCompile(`\s-goversion ["']?go1\.(\d+)`)
+	reGoVersion = regexp.MustCompile(`\s-goversion ["']?go1\.(\d+)(?:\.(\d+))?`)
 	// The Go compiler, run directly or through a -toolexec program.
 	reCompile = regexp.MustCompile(`(/pkg/tool/[^/\s]+/compile) `)
 	// The Go linker, run directly or through a -toolexec program. Only a
@@ -829,7 +829,7 @@ const startHeapMiB = "512"
 // or nothing. It goes before the line's own flags, so a -d=gcstart in the
 // call's -gcflags comes later and still wins.
 func gcStart(l string) string {
-	m := reGoMinor.FindStringSubmatch(l)
+	m := reGoVersion.FindStringSubmatch(l)
 	if m == nil {
 		return ""
 	}
@@ -848,6 +848,57 @@ func compileC(outside bool, weight int64) string {
 	return soloCompileC
 }
 
+// gopack is the shell function a script packs object files with, in place of
+// "go tool pack r", which would build the pack tool from source in every
+// fresh container. It appends what the go command appends (cmd/go's
+// packInternal): each file behind a header of its name, cut to 16 bytes, a
+// zero time and owner, mode 644 and its size, padded to an even length.
+// keepSyso is for a toolchain whose cut keeps a .syso suffix, by which its
+// linker knows an object it didn't compile. The C locale makes every shell
+// count the name's bytes. Being part of the script, it adds no input to a
+// package's cache key, as a tool would.
+func gopack(keepSyso bool) string {
+	syso := ""
+	if keepSyso {
+		syso = "case $m in *.syso) [ ${#m} -le 16 ] || m=$(printf %.11s \"$m\").syso ;; esac\n"
+	}
+	return "gopack() (\n" +
+		"export LC_ALL=C\n" +
+		"a=$1; shift\n" +
+		"for f; do\n" +
+		"m=${f##*/}\n" +
+		syso +
+		"n=$(wc -c <\"$f\")\n" +
+		"printf '%-16.16s%-12d%-6d%-6d%-8s%-10d`\\n' \"$m\" 0 0 0 644 \"$n\" >>\"$a\"\n" +
+		"cat \"$f\" >>\"$a\"\n" +
+		"if [ $((n % 2)) = 1 ]; then printf '\\0' >>\"$a\"; fi\n" +
+		"done\n" +
+		")\n"
+}
+
+// cutsSysoSuffix reports whether the toolchain of a compile line cuts a long
+// name to 16 bytes even when it ends in .syso, as Go did before 1.26.11 and
+// 1.27.4. A line that names no release is taken for a newer one.
+func cutsSysoSuffix(compile string) bool {
+	m := reGoVersion.FindStringSubmatch(compile)
+	if m == nil {
+		return false
+	}
+	minor, _ := strconv.Atoi(m[1])
+	patch, _ := strconv.Atoi(m[2])
+	return minor < 26 || minor == 26 && patch < 11 || minor == 27 && patch < 4
+}
+
+// packStep is a plan line that packs, with the pack step the go command does
+// in-process run by the script's gopack instead. Before Go 1.25 the plan runs
+// the toolchain's own pack, which stays.
+func packStep(l string) (_ string, byGopack bool) {
+	if args, ok := strings.CutPrefix(l, "go tool pack r "); ok {
+		return "gopack " + args, true
+	}
+	return l, false
+}
+
 // script renders a block as one shell script for its exec. A dependency's
 // archive is read from /work/lib. Archives get no Go build ID: the plan's are
 // temporary, and leaving them out lets early cutoff compare archives by
@@ -864,7 +915,7 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 	var heredoc []string
 	heredocTarget := ""
 	linkCfg := false
-	tools := false
+	toolDir, packs, cutSyso := false, false, false
 	needed := cdNeeded(b.lines)
 	for i, l := range b.lines {
 		// The link's import config names the archives it reads.
@@ -888,7 +939,7 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 		// on every machine.
 		if heredocTarget == "" && reToolDir.MatchString(l) {
 			l = reToolDir.ReplaceAllLiteralString(l, "/pkg/tool/$gohost/")
-			tools = true
+			toolDir = true
 		}
 		link := b.isLink && i == b.linkAt-1
 		if !link && strings.Contains(l, "-buildid") {
@@ -897,6 +948,7 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 		// The go command leaves -c out when it would be 1, so the value is
 		// put in one place on every compile rather than replaced.
 		if reCompile.MatchString(l) {
+			cutSyso = cutsSysoSuffix(l)
 			l = reConc.ReplaceAllString(l, "")
 			flags := " -c=" + conc + gcStart(l) + " "
 			if b.splits() {
@@ -904,10 +956,9 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 			}
 			l = reCompile.ReplaceAllString(l, "${1}"+flags)
 		}
-		// The go command packs archives in-process; "go tool pack" would
-		// build the pack tool from source in every fresh container.
-		l = strings.Replace(l, "go tool pack ", toolsDir+"/pack ", 1)
-		pack := strings.Contains(l, "/pack r ")
+		l, byGopack := packStep(l)
+		packs = packs || byGopack
+		pack := byGopack || strings.Contains(l, "/pack r ")
 		l = reDepArchive.ReplaceAllStringFunc(l, func(s string) string {
 			id := reDepArchive.FindStringSubmatch(s)[1]
 			dep := blocks[id]
@@ -970,9 +1021,12 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 		body.WriteString(l + "\n")
 	}
 	prelude := ""
-	if tools {
+	if toolDir {
 		// The machine's, which any toolchain reports, without switching.
 		prelude = "gohost=$(GOTOOLCHAIN=local go env GOHOSTOS GOHOSTARCH | paste -sd_ -)\n"
+	}
+	if packs {
+		prelude += gopack(!cutSyso)
 	}
 	return "set -e\n# " + b.importPath + "\n" + prelude + "mkdir -p " + strings.Join(dirs, " ") + "\n" + body.String()
 }
