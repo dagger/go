@@ -491,10 +491,23 @@ the Go patterns miss, such as generated inputs or non-Go embedded assets.
 | `project`    | The project containing a workspace path.      |
 | `module`     | The Go module containing a workspace path.    |
 
-Projects work as golangci-lint's do, rooted at each `staticcheck.conf`.
-Staticcheck merges a package's `staticcheck.conf` files itself, so a nested
-project still inherits from its parent's. Select it with
-`--staticcheck --lint`, and projects with `--staticcheck-project=PATH`.
+By default, only directories with a `staticcheck.conf` start projects.
+With no configuration, Staticcheck runs no checks. To also lint Go packages
+outside configured projects, enable `includeUnconfigured` (default `false`)
+in `dagger.toml`.
+
+```toml
+[modules.staticcheck.settings]
+includeUnconfigured = true
+```
+
+Each module with uncovered packages gets a project at its root that uses
+Staticcheck's defaults. Nested configurations keep their own projects and
+inherit parent settings. Skipping a nested project with `lint` also leaves
+its packages out of the parent run.
+
+Run `dagger check --staticcheck` for all selected projects or
+`dagger check --staticcheck-project=.` for the workspace root project.
 
 `version` is the Staticcheck release, built once with `go install` in a pinned
 Go container, or in the module's own when its Go is newer, and `goVersion` is
@@ -666,7 +679,7 @@ once, in Dang, rather than twice here.
 The Go changes can be checked with:
 
 ```sh
-dagger check -m .dagger/modules/go-dev
+dagger check --go-dev
 ```
 
 The Go selection checks require the PR 14802 collection API. The linter suites
@@ -677,15 +690,17 @@ suite under a `<tool>-checks` key, which prefixes its checks. Every module needs
 v1.0.0-beta.15 or later, the first release with collections and the
 `Workspace.resolve` that `//go:generate:container` uses.
 
-One suite, or one check, at a time:
+Use the installed suite's selector to run one suite or name a single check.
+Loading a suite with `-m` changes the workspace entrypoint and can run the
+same suite twice.
 
 ```sh
-dagger check -m .dagger/modules/go-dev            # the root go module
-dagger check -m gomod/.dagger/modules/e2e         # the shared library
-dagger check -m golangci-lint/.dagger/modules/e2e
-dagger check -m staticcheck/.dagger/modules/e2e
+dagger check --go-dev                  # the root go module
+dagger check --gomod-checks            # the shared library
+dagger check --golangci-lint-checks
+dagger check --staticcheck-checks
 
-dagger check -m gomod/.dagger/modules/e2e scan-check   # or one check by name
+dagger check gomod-checks:scan-check
 ```
 
 `testdata/` and `fixtures/` hold the modules the suites run against. Several of

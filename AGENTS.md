@@ -31,13 +31,15 @@ When changing a module, always make sure the tests are up to date.
 To run tests: `dagger check` runs all four suites, because each is installed in
 the root `dagger.toml`, with go-dev as the entrypoint.
 
-One suite, or one check, at a time:
+Use the installed suite selectors to keep go-dev as the entrypoint.
+Loading a suite with `-m` can run it twice and break `dag://generate-env`
+resolution in go-dev.
 
 ```sh
-dagger check -m .dagger/modules/go-dev            # the root go module
-dagger check -m gomod/.dagger/modules/e2e         # the shared library
-dagger check -m golangci-lint/.dagger/modules/e2e
-dagger check -m staticcheck/.dagger/modules/e2e
+dagger check --go-dev                  # the root go module
+dagger check --gomod-checks            # the shared library
+dagger check --golangci-lint-checks
+dagger check --staticcheck-checks
 
 dagger check gomod-checks:scan-check
 ```
