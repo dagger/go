@@ -211,12 +211,17 @@ type Gomod {
   covered from the root down. Nested project roots inside a covered part are
   left to their own projects, so no package is linted under two
   configurations. An unconfigured project covers only its own module.
+
+  With includeUnconfigured, an explicit path with neither a marker nor a
+  go.mod still covers the subtree at that path. Its separate module scopes
+  honor `select` and leave nested projects to their own scopes.
   """
   projectScopes(
     ws: Workspace!,
     root: String!,
     markers: [String!]!,
     includeUnconfigured: Boolean! = false,
+    select: [String!]! = [],
   ): [GoScope!]! {
     let project = normalize(root)
     let roots = markerRoots(ws, project, markers)
@@ -224,10 +229,10 @@ type Gomod {
     if (includeUnconfigured and roots.contains(project) == false) {
       let mod = at(project)
       let file = ws.findUp("go.mod", absolute(project))
-      if (file != null
-        and parentPath(file) == project
-        and mod.declaresModule(ws)
-        and hasUnconfiguredPackages(ws, mod, roots)) {
+      if (file == null or parentPath(file) != project) {
+        configuredScopes(ws, project, nested, skipNestedModules: true)
+          .filter { scope => at(scope.path).selected(select) }
+      } else if (mod.declaresModule(ws) and hasUnconfiguredPackages(ws, mod, roots)) {
         [GoScope(module: project, path: project, skip: (nested + mod.nestedRoots(ws)).uniq)]
       } else {
         []
@@ -237,7 +242,12 @@ type Gomod {
     }
   }
 
-  let configuredScopes(ws: Workspace!, project: String!, nested: [String!]!): [GoScope!]! {
+  let configuredScopes(
+    ws: Workspace!,
+    project: String!,
+    nested: [String!]!,
+    skipNestedModules: Boolean! = false,
+  ): [GoScope!]! {
     let start = absolute(project)
     let none: [String!]! = []
     let enclosing = ws.findUp("go.mod", start)
@@ -246,6 +256,7 @@ type Gomod {
       .findRoots(start: start, markers: ["go.mod"])
       .map { dir => workspaceRootPath(ws, dir) }
       .filter { dir => within(dir, project) }
+    let boundaries = if (skipNestedModules) { (nested + below).uniq } else { nested }
     (enclosingRoots + below)
       .uniq
       .filter { modPath => nested.any { dir => within(modPath, dir) } == false }
@@ -255,7 +266,7 @@ type Gomod {
         GoScope(
           module: modPath,
           path: scope,
-          skip: nested.filter { dir => within(dir, scope) and dir != scope },
+          skip: boundaries.filter { dir => within(dir, scope) and dir != scope },
         )
       }
   }

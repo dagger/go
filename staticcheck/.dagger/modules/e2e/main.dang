@@ -96,6 +96,85 @@ type E2e {
   let brokenPackage: String! = "package example\nimport \"regexp\"\nfunc Broken() *regexp.Regexp { return regexp.MustCompile(\"[\") }\n"
 
   """
+  An explicit subtree covers its descendant module even though only the
+  module can be discovered as a project.
+  """
+  explicitSubtreeCheck: Void @check {
+    let broken = directory
+      .withNewFile("group/lib/go.mod", "module example.com/lib\n\ngo 1.26.0\n")
+      .withNewFile("group/lib/lib.go", brokenPackage)
+      .withNewFile("group/lib/docs/README.md", "")
+    let ws = broken.asWorkspace
+    let off = staticcheck(includeUnconfigured: false)
+    let on = staticcheck(includeUnconfigured: true)
+    assert(staticcheck.projects(ws).keys == [], "default discovery found an unconfigured project")
+    assert(off.projects(ws).keys == [], "false discovered an unconfigured project")
+    assert(on.projects(ws).keys == ["group/lib"], "discovery did not find just the module")
+    assert(on.project(ws, "group/lib/docs").path == "group/lib", "lookup did not find the module")
+    let missing = { on.project(ws, "group").path } rescue {
+      err: Error! => err.message
+    }
+    assert(missing.contains("no project found"), "lookup accepted the unmarked parent: " + missing)
+
+    let fixed = broken.withNewFile("group/lib/lib.go", "package example\n").asWorkspace
+    [staticcheck, off, on].map { tool =>
+      let project = tool.project(ws, "group", findUp: false)
+      assert(project.path == "group", "explicit path changed to " + project.path)
+      let modules = project.modules(ws)
+      assert(modules == ["group/lib"], "explicit subtree modules: " + modules.join(", "))
+      let lint = project.lint(ws)
+      assert(lint.pass == false, "lint missed the broken group/lib/lib.go")
+      let failure = lint.error!
+      let output = failure.values.{{name, value}}
+        .filter { entry => entry.name == "stdout" or entry.name == "stderr" }
+        .map { entry => JSON.decode(`${entry.value}`) :: String! }
+        .join("\n")
+      assert(
+        failure.message.contains("exit code: 1") and output.match(`(?m)^lib\.go:[0-9]+:[0-9]+: .*\(SA1000\)$`) != null,
+        "missing descendant diagnostic: " + failure.message + "\n" + output,
+      )
+      run(project.lint(fixed))
+    }
+    null
+  }
+
+  """
+  An explicit subtree can cover part of its enclosing Go module and
+  descendant modules while respecting boundaries and skipped projects.
+  """
+  explicitSubtreeBoundariesCheck: Void @check {
+    let strict = "group/pkg/strict"
+    let lib = "group/lib"
+    let broken = directory
+      .withNewFile("go.mod", "module example.com/root\n\ngo 1.26.0\n")
+      .withNewFile("main.go", brokenPackage)
+      .withNewFile("group/pkg/pkg.go", brokenPackage)
+      .withNewFile(strict + "/staticcheck.conf", "checks = [\"SA1000\"]\n")
+      .withNewFile(strict + "/strict.go", brokenPackage)
+      .withNewFile(lib + "/go.mod", "module example.com/lib\n\ngo 1.26.0\n")
+      .withNewFile(lib + "/lib.go", brokenPackage)
+    let ws = broken.asWorkspace
+    let full = staticcheck(includeUnconfigured: true)
+    let modules = full.project(ws, "group", findUp: false).modules(ws)
+    assert(modules == [".", lib], "explicit subtree lost a module: " + modules.join(", "))
+
+    let selected = staticcheck(includeUnconfigured: true, lint: ["!" + strict, "!" + lib])
+    assert(selected.projects(ws).keys == ["."], "skipped projects were selected")
+    assert(selected.project(ws, strict).skipLint, "the configured project was not skipped")
+    assert(selected.project(ws, lib).skipLint, "the nested module was not skipped")
+    let subtree = selected.project(ws, "group", findUp: false)
+    assert(subtree.modules(ws) == ["."], "explicit subtree claimed a skipped module")
+    expectLintFailure(subtree.lint(ws), "explicit lint missed group/pkg")
+
+    let fixed = broken.withNewFile("group/pkg/pkg.go", "package example\n").asWorkspace
+    run(subtree.lint(fixed))
+    expectLintFailure(full.project(fixed, ".").lint(fixed), "the root package no longer failed")
+    expectLintFailure(full.project(fixed, strict).lint(fixed), "the configured package no longer failed")
+    expectLintFailure(full.project(fixed, lib).lint(fixed), "the excluded module no longer failed")
+    null
+  }
+
+  """
   Opt-in lookup skips configurations with no Go coverage. Default lookup
   still stops at the nearest configuration.
   """
@@ -299,145 +378,30 @@ type E2e {
     null
   }
 
-  let plainReport(text: String!): String! {
-    text.replaceMatches(`\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\))`, with: "")
-  }
-
-  let lintReportMatches(report: String!, project: String!, exitCode: Int!, listing: String! = ""): Boolean! {
-    let failed = exitCode == 1
-    let tally = if (failed) { "✘ 1 failed" } else { "✔ 1 passed" }
-    let failure: Regexp! = `^(    )?✘ (.+) [0-9][0-9.dhm]*s ERROR$`
-    let success: Regexp! = `^(    )?✔ (.+) [0-9][0-9.dhm]*s OK$`
-    let row = if (failed) { failure } else { success }
-    let text = plainReport(report).replaceMatches("== CHECKS ==", with: "CHECKS")
-    let sections = ("\n" + text).split("\nCHECKS ")
-    let cliError = text.match(`(?im)^error:|unknown flag:|failed to load module`) != null
-    if (sections.length != 2 or cliError) {
-      false
-    } else {
-      let section = sections[1]!.replaceMatches(`(?s)\n\n(== )?[A-Z].*`, with: "")
-      let lines = section.split("\n")
-      let grouped = section.contains("\n  CHECKS ")
-      # renderCheckNode indents children four spaces. Failure details are
-      # two spaces below the item, even when a step also ends in ERROR.
-      let rows = lines.filter { line =>
-        line.match(`^ +CHECKS |^[✔✘◐?] `) != null or (grouped and line.match(`^    [✔✘◐?] `) != null)
-      }.map { line =>
-        line.replaceMatches(row, with: "$1$2").replaceMatches(`^  CHECKS +`, with: "")
-      }
-      let key = "staticcheck-project=" + project
-      let uri = "dag://?check=lint&" + key
-      let short = [key, "staticcheck-project=\"" + project + "\""]
-      let selected = if (grouped) {
-        let group = rows[0] ?? ""
-        rows == ["staticcheck/projects/lint", tally, "    " + uri] or (
-          group.match(`^[A-Za-z_][A-Za-z_0-9]*\.lint$`) != null
-            and short.any { label => rows == [group, tally, "    " + label] }
-        )
-      } else {
-        let address = plainReport(listing).trimSpace
-          .replaceMatches(`^dag://#[A-Za-z_][A-Za-z_0-9]*\.lint&`, with: "dag://?check=lint&")
-        rows == [uri] or (rows.length == 1 and short.contains(rows[0]!) and address == uri)
-      }
-      let diagnostic = section.match(`(?m)^ *[┃│|]? *main\.go:[0-9]+:[0-9]+: .*\(SA1000\) *$`) != null
-      let otherError = lines.any { line =>
-        line.trimSpace.hasPrefix("! ") and (failed == false or line.match(`(exit code:? 1|\(SA1000\)) *$`) == null)
-      }
-      lines[0]!.trimSpace == tally and selected and diagnostic == failed and otherError == false
-    }
+  let commandOutput(args: [String!]!, result: Container!): String! {
+    args.join(" ") + `: exit ${result.exitCode}` + "\nstdout:\n" + result.stdout + "\nstderr:\n" + result.stderr
   }
 
   let selectedLint(client: Container!, project: String!, exitCode: Int!): Void {
     let args = ["/dev/.dagger/dagger", "--progress=report", "check", "--generated=false", "--staticcheck-project=" + project]
-    let result = client.withExec(args, expect: ANY, daggerInDaggerNewSession: true)
-    let report = result.stdout + "\n" + result.stderr
-    # Only a short, ungrouped row has no check name in the report itself.
-    let listing = if (plainReport(report).match(`(?m)^[✔✘] staticcheck-project=`) != null) {
-      let links = client.withExec(args + ["-la", "-f=link"], expect: ANY, daggerInDaggerNewSession: true)
-      assert(links.exitCode == 0, "could not list selected checks:\n" + links.stdout + links.stderr + "\n" + report)
-      links.stdout
-    } else { "" }
+    let listArgs = args + ["-l", "--all", "-f=link"]
+    let listing = client.withExec(listArgs, expect: ANY, daggerInDaggerNewSession: true)
+    let link = "dag://#StaticcheckProject.lint&staticcheck-project=" + project
     assert(
-      result.exitCode == exitCode and lintReportMatches(report, project, exitCode, listing),
-      `expected only lint for ${project} (exit ${exitCode}), got exit ${result.exitCode}:` + "\n" + report + listing,
+      listing.exitCode == 0 and listing.stdout.trimSpace == link,
+      "expected only " + link + "\n" + commandOutput(listArgs, listing),
     )
-    null
-  }
 
-  """
-  Selection must identify just one lint, even when its command and error
-  repeat the project label under the check.
-  """
-  selectionReportCheck: Void @check {
-    let nested = "tpl/internal/go_templates"
-    # Captured from the two beta.32 nested CLI runs. Only the inline shell
-    # script in the failed step title is abbreviated.
-    let details = "      ✘ withExec sh -c '...' go-packages ./... tpl/internal/go_templates staticcheck 0.1s ERROR\n"
-      + "      ┃ main.go:3:58: error parsing regexp: missing closing ]: `[` (SA1000)\n      ! exit code: 1\n"
-    let uri = "CHECKS  ✘ 1 failed\n✘ staticcheck/projects/lint 0.7s ERROR\n  CHECKS  ✘ 1 failed\n"
-      + "    ✘ dag://?check=lint&staticcheck-project=. 0.7s ERROR\n" + details
-    let passed = "CHECKS  ✔ 1 passed\n✔ staticcheck/projects/lint 1.0s OK\n  CHECKS  ✔ 1 passed\n"
-      + "    ✔ dag://?check=lint&staticcheck-project=tpl/internal/go_templates 1.0s OK\n"
-
-    # Simulated from dagger/dagger 5de1a103 renderCheckNode and SpanLabel.
-    let short = "== CHECKS ==  ✘ 1 failed\n✘ Example.lint 3m36s ERROR\n  == CHECKS ==  ✘ 1 failed\n"
-      + "    ✘ staticcheck-project=. 3m36s ERROR\n" + details
-    let ok = "== CHECKS ==  ✔ 1 passed\n✔ Example.lint 1.0s OK\n  == CHECKS ==  ✔ 1 passed\n"
-      + "    ✔ staticcheck-project=tpl/internal/go_templates 1.0s OK\n"
-
-    [uri, short].map { report =>
-      assert(lintReportMatches(report, ".", 1), "rejected root lint:\n" + report)
-      let repeated = report + "      ✘ staticcheck-project=. 3m36s ERROR\n      ┃ ✘ staticcheck-project=. 3m36s ERROR\n" + details
-      assert(lintReportMatches(repeated, ".", 1), "counted failure details as checks:\n" + repeated)
-      let invalid = [
-        report.replaceMatches(`(?m)^    ✘ .*\n`, with: ""),
-        report.replaceMatches(`project=\.`, with: "project=./other"),
-        report + "    ✔ staticcheck-project=other 0.5s OK\n",
-        report + "✘ another 0.5s ERROR\n",
-        report + "      ! connection lost\n",
-        report.replaceMatches(`^.*\n`, with: ""),
-        report.replaceMatches(`^([^\n]+)\n`, with: "$1  ✔ 1 passed\n"),
-        report.replaceMatches(`(?m)^(  .*CHECKS.*)1 failed`, with: "$1 2 failed"),
-        report.replaceMatches(`(?m)^✘ (.*) ERROR$`, with: "✔ $1 OK"),
-        report.replaceMatches("1 failed", with: "1 failed  ◐ 1 running"),
-        report.replaceMatches("1 failed", with: "1 failed  ? 1 not reported"),
-        report.replaceMatches(`(?m)^(    ✘ .*s) ERROR$`, with: "$1 OK"),
-        report.replaceMatches(`(?m)^    ✘ `, with: "    ✔ "),
-        report.replaceMatches("SA1000", with: "SA1001"),
-        report.replaceMatches(`main\.go`, with: "tpl/internal/go_templates/main.go"),
-        report.trimSuffix(details) + "      ! exit code: 1\n",
-        "Error: unknown flag: --staticcheck-project\n" + report,
-        "Error: failed to load module staticcheck\n" + report,
-      ]
-      invalid.map { sample =>
-        assert(lintReportMatches(sample, ".", 1) == false, "accepted invalid root result:\n" + sample)
-      }
-    }
-    let color = short.replaceMatches("✘", with: "\u001b[31m✘\u001b[0m")
-    assert(lintReportMatches(color, ".", 1), "ANSI escapes hid the selected lint")
-    let other = short.replaceMatches("Example.lint", with: "Example.test")
-    assert(lintReportMatches(other, ".", 1) == false, "accepted a non-lint matrix")
-    [passed, ok].map { report =>
-      assert(lintReportMatches(report, nested, 0), "rejected nested lint:\n" + report)
-      assert(lintReportMatches(report, ".", 1) == false, "nested lint counted as root lint")
-      let wrong = report.replaceMatches("go_templates", with: "go_templates2")
-      assert(lintReportMatches(wrong, nested, 0) == false, "matched only a prefix of the nested key")
-      assert(lintReportMatches(report + "      ! exit code: 1\n", nested, 0) == false, "ignored a command failure")
-      assert(lintReportMatches(report + "    ✔ other 0.1s OK\n", nested, 0) == false, "ignored an extra passing check")
-    }
-
-    # Simulated flat reports need the lint name in the row or the selected link.
-    let flat = "CHECKS  ✘ 1 failed\n✘ staticcheck-project=. 0.1s ERROR\nmain.go:3:58: invalid regexp (SA1000)\n"
-    let link = "dag://?check=lint&staticcheck-project=."
-    let matrix = "dag://#Example.lint&staticcheck-project=."
-    assert(lintReportMatches(flat, ".", 1, link), "ignored a lint URI")
-    assert(lintReportMatches(flat, ".", 1, matrix), "ignored a lint matrix address")
-    assert(lintReportMatches(flat.replaceMatches(`project=\.`, with: "project=\".\""), ".", 1, matrix), "ignored a quoted key")
-    assert(lintReportMatches(flat.replaceMatches(`staticcheck-project=\.`, with: link), ".", 1), "ignored a flat URI")
-    ["", matrix + "other", link + "\n" + matrix, "dag://#Example.test&staticcheck-project=."].map { listing =>
-      assert(lintReportMatches(flat, ".", 1, listing) == false, "accepted ambiguous selection: " + listing)
-    }
-    assert(lintReportMatches("", nested, 0) == false, "accepted an empty selection")
+    let result = client.withExec(args, expect: ANY, daggerInDaggerNewSession: true)
+    let diagnostic = (result.stdout + "\n" + result.stderr).match(`(?m)^[ \t]*(?:[┃│|][ \t]*)?main\.go:[0-9]+:[0-9]+: .*\(SA1000\)[ \t]*$`) != null
+    let expected = if (exitCode == 1) { "exit 1 with SA1000 in root main.go" } else { "exit 0" }
+    assert(
+      result.exitCode == exitCode and diagnostic == (exitCode == 1),
+      "expected " + expected + " from lint for " + project + "\n" + commandOutput(
+        args,
+        result,
+      ),
+    )
     null
   }
 

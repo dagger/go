@@ -162,6 +162,12 @@ type E2e {
     )
     let skip = scopes[0]!.skip
     assert(skip.contains("app/quiet") and skip.contains("app/other"), "missing project boundaries: " + skip.join(", "))
+
+    let subtree = gomod.projectScopes(ws, "app/pkg", markers, includeUnconfigured: true).{{module, path, skip}}
+    assert(
+      subtree.length == 1 and subtree[0]!.module == "app" and subtree[0]!.path == "app/pkg" and subtree[0]!.skip == [],
+      "explicit subtree did not stay within app/pkg",
+    )
     null
   }
 

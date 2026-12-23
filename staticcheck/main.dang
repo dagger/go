@@ -139,7 +139,8 @@ type Staticcheck {
   }
 
   """
-  The Staticcheck project containing a workspace path.
+  The Staticcheck project containing a workspace path. With findUp false,
+  take the path literally and lint the Go code it covers.
   """
   project(ws: Workspace!, path: String!, findUp: Boolean! = true): StaticcheckProject! {
     goProject(
@@ -239,7 +240,13 @@ type StaticcheckProject {
   let scopes(ws: Workspace!): [{{module: String!, path: String!, skip: [String!]!}}!]! {
     tool
       .lib
-      .projectScopes(ws, path, tool.configNames, includeUnconfigured: tool.includeUnconfigured).{{module, path, skip}}
+      .projectScopes(
+        ws,
+        path,
+        tool.configNames,
+        includeUnconfigured: tool.includeUnconfigured,
+        select: tool.lint,
+      ).{{module, path, skip}}
   }
 
   """
