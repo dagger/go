@@ -723,8 +723,7 @@ type Gomod {
   """
   Workspace directories holding Go files that patterns match, in Dagger's own
   glob syntax: a pattern selects the directories of the files `<pattern>/*.go`
-  matches. Every module's package listing asks for the same directories, so
-  as a call here they are globbed once per listing rather than once per module.
+  matches.
   """
   goFileDirectories(ws: Workspace!, patterns: [String!]!): [String!]! {
     let empty: [String!]! = []
