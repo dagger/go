@@ -95,6 +95,38 @@ type E2e {
 
   let brokenPackage: String! = "package example\nimport \"regexp\"\nfunc Broken() *regexp.Regexp { return regexp.MustCompile(\"[\") }\n"
 
+  """
+  Opt-in lookup skips configurations with no Go coverage. Default lookup
+  still stops at the nearest configuration.
+  """
+  emptyConfigurationCheck: Void @check {
+    let ws = directory
+      .withNewFile("group/staticcheck.conf", "")
+      .withNewFile("group/lib/go.mod", "module example.com/lib\n\ngo 1.26.0\n")
+      .withNewFile("group/lib/lib.go", brokenPackage)
+      .withNewFile("group/notes/staticcheck.conf", "")
+      .withNewFile("docs/staticcheck.conf", "")
+      .asWorkspace
+    let notes = "group/notes"
+    assert(staticcheck.project(ws, notes).path == notes, "default lookup skipped the nearest configuration")
+    let off = staticcheck(includeUnconfigured: false)
+    assert(off.project(ws, notes).path == notes, "false skipped the nearest configuration")
+
+    let tool = staticcheck(includeUnconfigured: true)
+    let keys = tool.projects(ws).keys
+    assert(keys == ["group"], "unexpected configured projects: " + keys.join(", "))
+    let project = tool.project(ws, notes)
+    assert(keys.contains(project.path), "lookup returned an unlisted project: " + project.path)
+    assert(project.modules(ws) == ["group/lib"], "lookup missed the enclosing project's module")
+    expectLintFailure(project.lint(ws), "lookup missed the diagnostic in group/lib")
+
+    let missing = { tool.project(ws, "docs").path } rescue {
+      err: Error! => err.message
+    }
+    assert(missing.contains("no project found"), "lookup accepted an empty configuration with no enclosing project")
+    null
+  }
+
   let hugo: Directory! {
     directory
       .withNewFile("go.mod", "module example.com/hugo\n\ngo 1.26.0\n")
@@ -227,6 +259,7 @@ type E2e {
     let selected = staticcheck(includeUnconfigured: true, lint: ["!" + nested])
     let roots = selected.projects(ws)
     assert(roots.keys == ["."], "excluding the subtree changed the root selection")
+    assert(selected.project(ws, nested).path == nested, "lookup passed over the skipped configuration")
     assert(selected.project(ws, nested).skipLint, "the configured subtree was not skipped")
     run(selected.projects(ws, includeSkipped: true).get(key: nested).lint(ws))
     run(roots.get(key: ".").lint(ws))
