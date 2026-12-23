@@ -55,7 +55,12 @@ type E2e {
     )
     let selected = gofmt(format: ["!child", "**"])
     assert(selected.modules(ws).keys == ["."], "format exclusion lost")
-    assert(selected.modules(ws, includeSkipped: true).keys == modules.keys, "includeSkipped hid a module")
+    let inspectable = selected.modules(ws, includeSkipped: true)
+    assert(inspectable.keys == modules.keys, "includeSkipped hid a module")
+    let skipped = inspectable.get(key: "child")
+    assert(skipped.generate(ws).isEmpty, "skipped child formatted its files")
+    let broken = ws.withNewFile("child/sub/sub.go", "package sub\nfunc (\n")
+    assert(skipped.generate(broken).isEmpty, "skipped child parsed invalid Go")
     assert(gofmt.modules(ws, exclude: ["child/**"]).keys == ["."], "exclude did not reach discovery")
     assert(
       selected.modules(ws).get(key: ".").generate(ws).asPatch.contents == parent.asPatch.contents,
@@ -122,11 +127,11 @@ type E2e {
     checks[0]!.pass
   }
 
-  let preview(ws: Workspace!): Changeset! {
-    let roots = ws.artifacts.filterTypes(["Generator"]).dimensionKeys("gofmt-go-module")
-    let modules = gofmt.modules(ws)
+  let preview(generators: Artifacts!): Changeset! {
     changeset.withChangesets(
-      changes: roots.map { root => modules.get(key: root).generate(ws) },
+      changes: generators.asGenerators.{{changeset.{{id}}}}.map { generator =>
+        node(generator.changeset.id).{{... on Changeset!}}
+      },
     )
   }
 
@@ -158,7 +163,7 @@ type E2e {
       checks.filterDimensionKeys("gofmt-go-module", ["."]).asChecks.{{pass}}[0]!.pass == false,
       "pkg/vendor passed",
     )
-    let edits = preview(caller)
+    let edits = preview(generators)
     let expected = files.withNewFile("pkg/vendor/x.go", "package x\n")
     let unexpected = files.withChanges(edits).changes(expected)
     assert(unexpected.isEmpty, "unexpected preview:\n" + unexpected.asPatch.contents)
@@ -167,7 +172,7 @@ type E2e {
     let applied = caller.withChanges(edits)
     let after = applied.directory("/", exclude: [".tools", "dagger.toml"])
     assert(after.changes(expected).isEmpty, "apply should format only pkg/vendor/x.go")
-    assert(preview(applied).isEmpty, "second preview changed files")
+    assert(preview(applied.artifacts.filterTypes(["Generator"])).isEmpty, "second preview changed files")
     let clean = applied.artifacts.filterTypes(["Check"]).asChecks.{{pass}}
     assert(clean.length == roots.length and clean.all { check => check.pass }, "stale check failed after apply")
     let onlyDependency = installed(ws, files, `format = ["!."]`).withWorkdir("vendor")
@@ -175,7 +180,10 @@ type E2e {
       onlyDependency.artifacts.filterTypes(["Generator"]).dimensionKeys("gofmt-go-module") == ["vendor/y"],
       "expected only vendor/y",
     )
-    assert(preview(onlyDependency).isEmpty and checkPasses(onlyDependency), "excluding root exposed vendor/y")
+    assert(
+      preview(onlyDependency.artifacts.filterTypes(["Generator"])).isEmpty and checkPasses(onlyDependency),
+      "excluding root exposed vendor/y",
+    )
     null
   }
 
@@ -190,9 +198,10 @@ type E2e {
       .withNewFile("child/vendor/y/sub/go.mod", "module example.com/sub\n\ngo 1.27\n")
       .withNewFile("child/vendor/y/sub/broken.go", "invalid")
     let caller = installed(ws, files).withWorkdir("child/vendor")
-    let roots = caller.artifacts.filterTypes(["Generator"]).dimensionKeys("gofmt-go-module")
+    let generators = caller.artifacts.filterTypes(["Generator"])
+    let roots = generators.dimensionKeys("gofmt-go-module")
     assert(roots == ["child/vendor", "child/vendor/y/sub"], "unexpected roots: " + roots.join(", "))
-    assert(preview(caller).isEmpty, "generated changes in child/vendor")
+    assert(preview(generators).isEmpty, "generated changes in child/vendor")
     let checks = caller.artifacts.filterTypes(["Check"]).asChecks.{{pass}}
     assert(checks.length == 2 and checks.all { check => check.pass }, "syntax error in vendored code failed checking")
     null
@@ -206,8 +215,12 @@ type E2e {
     let caller = installed(ws, source, `format = ["."]`)
     let generators = caller.artifacts.filterTypes(["Generator"])
     assert(generators.dimensionKeys("gofmt-go-module") == ["."], "expected only the root generator")
+    assert(
+      caller.artifacts.filterTypes(["Check"]).dimensionKeys("gofmt-go-module") == ["."],
+      "expected only the root stale check",
+    )
     assert(checkPasses(caller) == false, "unformatted files passed the stale check")
-    let edits = gofmt.modules(caller).get(key: ".").generate(caller)
+    let edits = preview(generators)
     assert(edits.modifiedPaths.length == 2, "preview missed edits")
     let patch = edits.asPatch.contents
     assert(
@@ -218,8 +231,112 @@ type E2e {
     let applied = caller.withChanges(edits)
     assert(applied.file("root.go").contents == "package root\n", "apply missed root.go")
     assert(applied.file("child/sub/sub.go").contents == "package   sub\n", "apply changed the child")
-    assert(gofmt.modules(applied).get(key: ".").generate(applied).isEmpty, "second run changed files")
+    assert(preview(applied.artifacts.filterTypes(["Generator"])).isEmpty, "second run changed files")
     assert(checkPasses(applied), "formatted root failed the stale check")
+    null
+  }
+
+  let pathExclusions = ["docs/v*/**", "sdk/go/testdata/broken.go"]
+
+  let pathExclusionSource: Directory! {
+    directory
+      .withNewFile("go.mod", "module example.com/root\n\ngo 1.27\n")
+      .withNewFile("docs/v1/example.go", "package   example\n")
+      .withNewFile("docs/current/example.go", "package   example\n")
+      .withNewFile("sdk/go/go.mod", "module example.com/sdk\n\ngo 1.27\n")
+      .withNewFile("sdk/go/testdata/broken.go", "package broken\nfunc (\n")
+      .withNewFile("sdk/go/testdata/valid.go", "package   fixture\n")
+      .withNewFile("sdk/go/docs/v1/example.go", "package   example\n")
+  }
+
+  """
+  Installed generators and their stale checks honor workspace-relative globs
+  for the whole collection and for a single selected module.
+  """
+  excludePathsCheck(ws: Workspace!): Void @check {
+    let files = pathExclusionSource
+    let caller = installed(ws, files, ```toml
+      format = ["!.tools"]
+      excludePaths = ["docs/v*/**", "sdk/go/testdata/broken.go"]
+    ```)
+    let expectedChild = files
+      .withNewFile("sdk/go/testdata/valid.go", "package fixture\n")
+      .withNewFile("sdk/go/docs/v1/example.go", "package example\n")
+    let expectedAll = expectedChild.withNewFile("docs/current/example.go", "package example\n")
+    let generators = caller.artifacts.filterTypes(["Generator"])
+    let dimension = "gofmt-go-module"
+    let roots = [".", "sdk/go"]
+    assert(generators.dimensionKeys(dimension) == roots, "path exclusions changed generator keys")
+    let checks = caller.artifacts.filterTypes(["Check"])
+    assert(checks.dimensionKeys(dimension) == roots, "path exclusions changed stale check keys")
+    let dirty = checks.asChecks.{{pass}}
+    assert(dirty.length == 2 and dirty.all { check => check.pass == false }, "covered formatting passed")
+    let edits = preview(generators)
+    assert(files.withChanges(edits).changes(expectedAll).isEmpty, "unexpected full preview:\n" + edits.asPatch.contents)
+    let child = preview(generators.filterDimensionKeys(dimension, ["sdk/go"]))
+    assert(files.withChanges(child).changes(expectedChild).isEmpty, "unexpected child preview:\n" + child.asPatch.contents)
+    let inside = caller.withWorkdir("sdk/go/docs")
+    let installedInside = preview(inside.artifacts.filterTypes(["Generator"]))
+    let direct = gofmt(excludePaths: pathExclusions).modules(inside).get(key: "sdk/go").generate(inside)
+    assert(installedInside.asPatch.contents == child.asPatch.contents, "installed exclusions moved with cwd")
+    assert(direct.asPatch.contents == child.asPatch.contents, "direct exclusions differ from installed exclusions")
+    let before = caller.directory("/", exclude: [".tools", "dagger.toml"])
+    assert(before.changes(files).isEmpty, "check or preview changed files")
+    let onlyChild = caller.withChanges(child)
+    assert(
+      onlyChild.directory("/", exclude: [".tools", "dagger.toml"]).changes(expectedChild).isEmpty,
+      "child apply changed excluded or unselected files",
+    )
+    let childChecks = onlyChild.artifacts.filterTypes(["Check"])
+    assert(
+      childChecks.filterDimensionKeys(dimension, ["sdk/go"]).asChecks.{{pass}}[0]!.pass,
+      "formatted child failed",
+    )
+    assert(
+      childChecks.filterDimensionKeys(dimension, ["."]).asChecks.{{pass}}[0]!.pass == false,
+      "child apply formatted the root",
+    )
+    let applied = caller.withChanges(edits)
+    assert(
+      applied.directory("/", exclude: [".tools", "dagger.toml"]).changes(expectedAll).isEmpty,
+      "whole collection apply changed unexpected files",
+    )
+    assert(preview(applied.artifacts.filterTypes(["Generator"])).isEmpty, "second preview changed files")
+    let clean = applied.artifacts.filterTypes(["Check"]).asChecks.{{pass}}
+    assert(clean.length == 2 and clean.all { check => check.pass }, "excluded fixture failed after apply")
+    null
+  }
+
+  """
+  Excluded files can contain invalid Go. Covered syntax errors name the file.
+  """
+  excludedSyntaxCheck(ws: Workspace!): Void @check {
+    let files = pathExclusionSource
+    let onlySDK = `format = ["sdk/go"]`
+    let omitted = installed(ws, files, onlySDK)
+    let empty = installed(ws, files, onlySDK + "\nexcludePaths = []")
+    let allExcluded = installed(ws, files, onlySDK + "\nexcludePaths = [\"sdk/go/**\"]")
+    let withExclusions = installed(ws, files, onlySDK + "\nexcludePaths = [\"sdk/go/testdata/broken.go\"]")
+      .withNewFile("sdk/go/testdata/valid.go", "package fixture\nfunc (\n")
+    requireSyntaxFailure(omitted, "testdata/broken.go")
+    requireSyntaxFailure(empty, "testdata/broken.go")
+    requireSyntaxFailure(withExclusions, "testdata/valid.go")
+    let generators = allExcluded.artifacts.filterTypes(["Generator"])
+    assert(generators.dimensionKeys("gofmt-go-module") == ["sdk/go"], "excluded paths hid the module")
+    assert(preview(generators).isEmpty and checkPasses(allExcluded), "module with all files excluded was dirty")
+    null
+  }
+
+  let requireSyntaxFailure(ws: Workspace!, file: String!): Void {
+    let failure = {
+      preview(ws.artifacts.filterTypes(["Generator"])).isEmpty
+      "unexpected success"
+    } rescue {
+      err: Error! => err.message
+    }
+    assert(failure.contains(file), "missing generator syntax diagnostic: " + failure)
+    let error = ws.artifacts.filterTypes(["Check"]).asChecks.{{error.{{message}}}}[0]!.error
+    assert(error != null and error!.message.contains(file), "missing stale check syntax diagnostic")
     null
   }
 

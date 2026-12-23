@@ -22,6 +22,11 @@ type Gofmt {
   """
   format: [String!]! = ["**"]
 
+  """
+  Workspace-relative Dagger globs to exclude from formatting and stale checks.
+  """
+  excludePaths: [String!]! = []
+
   new(
     """
     Go version for every module, overriding go.mod. Ignored when base is set.
@@ -35,6 +40,12 @@ type Gofmt {
     Module roots to format, e.g. ["**", "!docs"]. "!" excludes.
     """
     format: [String!]! = ["**"],
+    """
+    Files and subtrees to skip within selected modules. Use workspace-relative
+    Dagger globs, e.g. ["docs/v*/**", "sdk/go/testdata/broken.go"].
+    The default [] adds no path exclusions.
+    """
+    excludePaths: [String!]! = [],
   ) {
     self.warnings = if (goVersion != null and base != null) {
       [
@@ -47,12 +58,14 @@ type Gofmt {
     self.goVersion = if (base == null) { goVersion } else { null }
     self.base = base
     self.format = gomod.settingPatterns(format)
+    self.excludePaths = excludePaths
     self
   }
 
   """
   Go modules at or below the working directory, plus the enclosing module.
   Modules the format setting skips are left out unless includeSkipped.
+  Generating a skipped module returns an empty changeset.
   """
   modules(
     ws: Workspace!,
@@ -61,9 +74,14 @@ type Gofmt {
     includeSkipped: Boolean! = false,
   ): GoModules! {
     let roots = gomod.modules(ws, include: include, exclude: exclude).{{path}}.map { mod => mod.path }
+    let selectedRoots = roots.filter { root => gomod.at(root).selected(format) }
     GoModules(
-      paths: roots.filter { root => includeSkipped or gomod.at(root).selected(format) },
-      tool: self,
+      paths: if (includeSkipped) { roots } else { selectedRoots },
+      selectedRoots: selectedRoots,
+      versionOverride: goVersion,
+      base: base,
+      warnings: warnings,
+      excludePaths: excludePaths,
     )
   }
 }
@@ -73,9 +91,22 @@ Go modules to format, keyed by workspace-relative root.
 """
 type GoModules @collection {
   paths: [String!]! @keys
-  let tool: Gofmt!
+  let selectedRoots: [String!]!
+  let versionOverride: String
+  let base: Container
+  let warnings: [String!]!
+  let excludePaths: [String!]!
 
-  module(path: String!): GoModule! @get { GoModule(path: path, tool: tool) }
+  module(path: String!): GoModule! @get {
+    GoModule(
+      path: path,
+      selected: selectedRoots.contains(path),
+      versionOverride: versionOverride,
+      base: base,
+      warnings: warnings,
+      excludePaths: excludePaths,
+    )
+  }
 }
 
 """
@@ -83,14 +114,18 @@ A Go module rooted at a workspace-relative path.
 """
 type GoModule {
   path: String!
-  let tool: Gofmt!
+  let selected: Boolean!
+  let versionOverride: String
+  let base: Container
+  let warnings: [String!]!
+  let excludePaths: [String!]!
 
   """
   Go version used for formatting. Null with a custom base.
   """
   goVersion(ws: Workspace!): String {
-    if (tool.base == null) {
-      tool.goVersion ?? gomod.at(path).goVersion(ws) ?? gomod.defaultGoVersion
+    if (base == null) {
+      versionOverride ?? gomod.at(path).goVersion(ws) ?? gomod.defaultGoVersion
     } else {
       null
     }
@@ -100,21 +135,28 @@ type GoModule {
   Format this module's Go files with gofmt.
   """
   generate(ws: Workspace!): Changeset! @generate {
-    let vendored = path
+    if (selected and isVendored(ws) == false) {
+      formatFiles(ws)
+    } else {
+      changeset
+    }
+  }
+
+  let isVendored(ws: Workspace!): Boolean! {
+    path
       .split("/")
       .reduce({{dir: "/", found: false}}) { state, segment =>
         let dependency = segment == "vendor" and ws.findUp("go.mod", state.dir) == state.dir + "go.mod"
         {{dir: state.dir + segment + "/", found: state.found or dependency}}
       }
       .found
-    if (vendored) { changeset } else { formatFiles(ws) }
   }
 
   let formatFiles(ws: Workspace!): Changeset! {
-    let toolchain = if (tool.base == null) {
+    let toolchain = if (base == null) {
       gomod.goContainer(goVersion(ws)!)
     } else {
-      tool.base!.withoutEntrypoint
+      base!.withoutEntrypoint
     }
     # Nested roots are literal paths, not exclusion globs. Even a go.mod
     # outside the selected collection owns its subtree.
@@ -122,16 +164,25 @@ type GoModule {
     let owned = gomod.at(path).nestedRoots(ws).reduce(files) { tree, root =>
       tree.withoutDirectory(root.trimPrefix(path + "/"))
     }
+    let covered = if (excludePaths.length == 0) {
+      owned
+    } else {
+      directory
+        .withDirectory(path, owned)
+        .filter(exclude: excludePaths)
+        .withNewDirectory(path)
+        .directory(path)
+    }
     # gofmt opens .go symlinks, even when their targets belong to another
     # module. Omit links from both sides of the diff and format each target
     # at its own path.
     let source = container
       .from(gomod.toolImage)
-      .withMountedDirectory("/src", owned)
+      .withMountedDirectory("/src", covered)
       .withExec(["find", "/src", "-type", "l", "-delete"])
       .directory("/src")
     let result = gomod
-      .withWarnings(toolchain, tool.warnings)
+      .withWarnings(toolchain, warnings)
       .withMountedDirectory("/src", source, owner: toolchain.user)
       .withWorkdir("/src")
       .withExec(["gofmt", "-w", "."], expect: ANY)

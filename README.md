@@ -541,20 +541,30 @@ It never runs `goimports`, `gofmt -s` or `go generate`.
 
 | Setting | Meaning |
 | ------- | ------- |
-| `format` | Module roots to format, default `["**"]`. See [Scoping](#scoping). Excluded modules have no generator or stale check. |
+| `format` | Module roots to format, default `["**"]`. See [Scoping](#scoping). Only selected roots appear in generator and stale check listings. |
+| `excludePaths` | Files and subtrees to skip within selected modules. Uses workspace-relative Dagger exclusion globs and defaults to `[]`. |
 | `goVersion` | Override the Go version from each module's `go.mod` for all modules. |
 | `base` | Supply a container with its own Go toolchain and `gofmt`. This overrides `goVersion`, which is then recorded in `warnings`. |
 
 This `dagger.toml` example selects Go 1.26 and excludes the modules under
-`examples`.
+`examples`. Within the remaining modules it skips versioned documentation and
+one fixture while continuing to format and check the other Go files.
 
 ```toml
 [modules.gofmt.settings]
 format = ["**", "!examples"]
+excludePaths = ["docs/v*/**", "sdk/go/testdata/broken.go"]
 goVersion = "1.26"
 # To supply your own toolchain, replace goVersion with this setting.
 # base = "golang:1.26-alpine"
 ```
+
+Path globs start at the workspace root, including when you explicitly select
+a module or call it from a subdirectory. The example matches files under
+`docs/v1/` and the fixture at exactly `sdk/go/testdata/broken.go`.
+Gofmt applies these globs after discovering modules and assigning files to
+their owning module. A selected module with every eligible file excluded
+keeps its key and passes its stale check.
 
 Run these commands from the workspace root. Dagger v1.0.0-beta.32 prefixes
 generated paths with the working directory when run from a subdirectory.
@@ -563,18 +573,23 @@ all selected modules.
 
 ```console
 $ dagger list generators --gofmt -a
+$ dagger call gofmt modules --include-skipped keys
 $ dagger generate --gofmt --gofmt-go-module=sdk/go --no-apply
-$ dagger call gofmt modules get --key=sdk/go generate as-patch contents
+$ dagger call gofmt modules get --key=sdk/go generate changeset as-patch contents
 $ dagger generate --gofmt --gofmt-go-module=sdk/go -y
 $ dagger check --gofmt --gofmt-go-module=sdk/go
 ```
 
+Use `--include-skipped` on `modules` to inspect keys excluded by `format`.
+Calling `generate` on one of those keys returns an empty changeset.
+
 `--no-apply` previews the changed paths and line counts. The `as-patch` call
-shows the full diff. Only `-y` in this example applies the changeset.
+shows the full diff. On Dagger v1.0.0-beta.32, omit `changeset` from that call.
+Use `-y` to apply the changeset.
 Dagger's built-in stale check fails and shows the diff without writing files
 when formatting is due. After applying, another preview is empty and the
-check passes. A syntax error fails both generation and checking and names
-the offending file.
+check passes. A syntax error in a covered file fails both generation and
+checking and names the file. An excluded fixture may contain invalid Go.
 
 ### `gomod`
 
