@@ -118,6 +118,60 @@ type E2e {
   }
 
   """
+  Unconfigured modules own only their packages outside nested projects.
+  Discovery from inside a module keeps its boundaries outside the cwd.
+  """
+  unconfiguredProjectCheck: Void @check {
+    let ws = directory
+      .withNewFile("app/go.mod", "module example.com/app\n")
+      .withNewFile("app/pkg/main.go", "package app\n")
+      .withNewFile("app/quiet/lint.conf", "")
+      .withNewFile("app/quiet/main.go", "package quiet\n")
+      .withNewFile("app/other/go.mod", "module example.com/other\n")
+      .withNewFile("app/other/pkg/main.go", "package other\n")
+      .withNewFile("empty/go.mod", "module example.com/empty\n")
+      .withNewFile("empty/_hidden/main.go", "package hidden\n")
+      .withNewFile("deps/go.mod", "module example.com/deps\n")
+      .withNewFile("deps/vendor/lib/lib.go", "package lib\n")
+      .withNewFile("broken/go.mod", "go 1.26\n")
+      .withNewFile("broken/main.go", "package broken\n")
+      .asWorkspace
+    let markers = ["lint.conf"]
+    let roots = gomod.projectRoots(ws, markers, includeUnconfigured: true)
+    assert(
+      roots.length == 3 and roots.contains("app") and roots.contains("app/quiet") and roots.contains("app/other"),
+      "unexpected project roots: " + roots.join(", "),
+    )
+    assert(
+      gomod.projectRoot(ws, "app/other/pkg", markers, includeUnconfigured: true) == "app/other",
+      "lookup passed over a nested unconfigured module",
+    )
+    assert(
+      gomod.projectRoot(ws, "app/quiet", markers, includeUnconfigured: true) == "app/quiet",
+      "lookup passed over a nested marker",
+    )
+    let inside = ws.withWorkdir("app/pkg")
+    assert(
+      gomod.projectRoots(inside, markers, includeUnconfigured: true) == ["app"],
+      "discovery missed the enclosing module or escaped the cwd",
+    )
+    let scopes = gomod.projectScopes(inside, "app", markers, includeUnconfigured: true).{{module, path, skip}}
+    assert(
+      scopes.length == 1 and scopes[0]!.module == "app" and scopes[0]!.path == "app",
+      "the enclosing project claimed another module",
+    )
+    let skip = scopes[0]!.skip
+    assert(skip.contains("app/quiet") and skip.contains("app/other"), "missing project boundaries: " + skip.join(", "))
+
+    let subtree = gomod.projectScopes(ws, "app/pkg", markers, includeUnconfigured: true).{{module, path, skip}}
+    assert(
+      subtree.length == 1 and subtree[0]!.module == "app" and subtree[0]!.path == "app/pkg" and subtree[0]!.skip == [],
+      "explicit subtree did not stay within app/pkg",
+    )
+    null
+  }
+
+  """
   A project rooted at a marker covers the modules below it that no nested
   marker claims, and the part of an enclosing module below it; nested markers
   inside a covered module are skipped, and only packages outside them run.

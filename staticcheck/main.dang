@@ -1,5 +1,13 @@
 """
-Lint Go projects in a workspace with Staticcheck, one per staticcheck.conf.
+Lint Go projects with Staticcheck. By default, only directories with a
+staticcheck.conf start projects. Set includeUnconfigured to lint uncovered
+Go packages with Staticcheck's defaults, one project per Go module.
+Nested configurations keep their own projects and inherited settings.
+
+```toml
+[modules.staticcheck.settings]
+includeUnconfigured = true
+```
 """
 type Staticcheck {
   """
@@ -32,6 +40,11 @@ type Staticcheck {
   """
   lint: [String!]! = ["**"]
 
+  """
+  Under [modules.staticcheck.settings], includeUnconfigured = true adds uncovered modules. Defaults to false. Nested configurations keep their own projects.
+  """
+  includeUnconfigured: Boolean! = false
+
   new(
     """
     Staticcheck release, e.g. "v0.8.2".
@@ -53,6 +66,14 @@ type Staticcheck {
     Project roots to lint, e.g. ["**", "!docs"]. "!" excludes.
     """
     lint: [String!]! = ["**"],
+    """
+    Lint uncovered Go packages with Staticcheck's defaults, one project per module.
+    Defaults to false. Nested configurations keep their own projects.
+
+    [modules.staticcheck.settings]
+    includeUnconfigured = true
+    """
+    includeUnconfigured: Boolean! = false,
   ) {
     self.warnings = if (goVersion != null and base != null) {
       [
@@ -67,6 +88,7 @@ type Staticcheck {
     self.base = base
     self.includeExtraFiles = includeExtraFiles
     self.lint = gomod.settingPatterns(lint)
+    self.includeUnconfigured = includeUnconfigured
     self
   }
 
@@ -89,9 +111,10 @@ type Staticcheck {
   let lib: Gomod! { gomod(includeExtraFiles: includeExtraFiles) }
 
   """
-  Staticcheck projects at or below the working directory, keyed by the
-  directory holding their staticcheck.conf. Projects the lint setting skips
-  are left out unless includeSkipped.
+  Staticcheck projects keyed by workspace-relative project root.
+  With includeUnconfigured, module roots with uncovered packages are
+  projects too. Projects the lint setting skips are left out unless
+  includeSkipped.
   """
   projects(
     ws: Workspace!,
@@ -109,16 +132,24 @@ type Staticcheck {
         include: include,
         exclude: exclude,
         select: if (includeSkipped) { everything } else { lint },
+        includeUnconfigured: includeUnconfigured,
       ),
       tool: self,
     )
   }
 
   """
-  The Staticcheck project containing a workspace path.
+  The Staticcheck project containing a workspace path. With findUp false,
+  take the path literally and lint the Go code it covers.
   """
   project(ws: Workspace!, path: String!, findUp: Boolean! = true): StaticcheckProject! {
-    goProject(if (findUp) { lib.projectRoot(ws, path, configNames) } else { path })
+    goProject(
+      if (findUp) {
+        lib.projectRoot(ws, path, configNames, includeUnconfigured: includeUnconfigured)
+      } else {
+        path
+      },
+    )
   }
 
   """
@@ -153,7 +184,7 @@ type Staticcheck {
 # arguments for installed multi-file Dang modules. See dagger/dagger#13476.
 
 """
-Staticcheck projects in a workspace, keyed by configuration root.
+Staticcheck projects in a workspace, keyed by project root.
 """
 type StaticcheckProjects @collection {
   """
@@ -182,8 +213,7 @@ type StaticcheckProjects @collection {
 }
 
 """
-A Staticcheck project: the directory holding a staticcheck.conf and everything
-below it that no nested staticcheck.conf claims.
+A configured directory or an opted-in Go module, excluding nested projects.
 """
 type StaticcheckProject {
   """
@@ -204,7 +234,19 @@ type StaticcheckProject {
   Roots of the Go modules this project lints.
   """
   modules(ws: Workspace!): [String!]! {
-    tool.lib.projectScopes(ws, path, tool.configNames).{{module}}.map { scope => scope.module }
+    scopes(ws).map { scope => scope.module }
+  }
+
+  let scopes(ws: Workspace!): [{{module: String!, path: String!, skip: [String!]!}}!]! {
+    tool
+      .lib
+      .projectScopes(
+        ws,
+        path,
+        tool.configNames,
+        includeUnconfigured: tool.includeUnconfigured,
+        select: tool.lint,
+      ).{{module, path, skip}}
   }
 
   """
@@ -225,7 +267,7 @@ type StaticcheckProject {
     # Merging one output from each container forces all lint commands to run
     # in parallel until Dagger supports directly awaiting multiple containers.
     # A scope path belongs to one project only, so it keys the layer.
-    tool.lib.projectScopes(ws, path, tool.configNames).{{module, path, skip}}.reduce(layers) { merged, scope =>
+    scopes(ws).reduce(layers) { merged, scope =>
       merged.withDirectory(
         scope.path,
         directory.withFile(

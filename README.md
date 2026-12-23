@@ -491,10 +491,23 @@ the Go patterns miss, such as generated inputs or non-Go embedded assets.
 | `project`    | The project containing a workspace path.      |
 | `module`     | The Go module containing a workspace path.    |
 
-Projects work as golangci-lint's do, rooted at each `staticcheck.conf`.
-Staticcheck merges a package's `staticcheck.conf` files itself, so a nested
-project still inherits from its parent's. Select it with
-`--staticcheck --lint`, and projects with `--staticcheck-project=PATH`.
+By default, only directories with a `staticcheck.conf` start projects.
+With no configuration, Staticcheck runs no checks. To also lint Go packages
+outside configured projects, enable `includeUnconfigured` (default `false`)
+in `dagger.toml`.
+
+```toml
+[modules.staticcheck.settings]
+includeUnconfigured = true
+```
+
+Each module with uncovered packages gets a project at its root that uses
+Staticcheck's defaults. Nested configurations keep their own projects and
+inherit parent settings. Skipping a nested project with `lint` also leaves
+its packages out of the parent run.
+
+Run `dagger check --staticcheck` for all selected projects or
+`dagger check --staticcheck-project=.` for the workspace root project.
 
 `version` is the Staticcheck release, built once with `go install` in a pinned
 Go container, or in the module's own when its Go is newer, and `goVersion` is
@@ -703,8 +716,10 @@ workspace.
 
 Two differences are worth knowing before you switch:
 
-- They lint projects, rooted at each configuration file, rather than Go
-  modules. A repository with no configuration file is not linted at all.
+- By default, both linters root projects at configuration files and skip
+  repositories without one. Staticcheck's `includeUnconfigured` setting also
+  lints Go modules with packages outside configured projects. See the
+  [Staticcheck example](#staticcheck).
 - `skipLint` no longer takes a workspace. It never read one; selection is a
   question about a path.
 - A bare scan no longer implies test inputs. The standalone modules were
