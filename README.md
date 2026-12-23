@@ -531,8 +531,12 @@ walks all directories, including `testdata`, hidden and `_`-prefixed directories
 and formats every `.go` file whose name does not start with a dot. This includes
 tests, generated code and files excluded by build constraints. It skips the
 module's root `vendor/` and stops at every nested `go.mod`, even when the
-nested module is excluded. It preserves symlinks and formats a linked file
-only at its own path, when that path is covered by a selected module.
+nested module is excluded. A module at or inside a containing module's root
+`vendor/` keeps its collection key, but `gofmt` never formats or flags its
+files, even when the containing module is excluded.
+
+It preserves symlinks and formats a linked file only at its own path, when
+that path is covered by a selected module.
 It never runs `goimports`, `gofmt -s` or `go generate`.
 
 | Setting | Meaning |

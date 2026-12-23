@@ -16,6 +16,12 @@ type E2e {
       .withNewFile("child/sub/sub.go", "package   sub\n")
   }
 
+  let formattedParent: Directory! {
+    source
+      .withNewFile("root.go", "package root\n")
+      .withNewFile("pkg/lib.go", "package lib\n\nvar X = 1\n")
+  }
+
   """
   Only module roots have generators. A selection never transfers ownership
   of a nested module to its parent.
@@ -30,9 +36,6 @@ type E2e {
     )
     let parent = modules.subset(keys: ["."]).get(key: ".").generate(ws)
     let child = modules.subset(keys: ["child"]).get(key: "child").generate(ws)
-    let formattedParent = source
-      .withNewFile("root.go", "package root\n")
-      .withNewFile("pkg/lib.go", "package lib\n\nvar X = 1\n")
     assert(
       source.withChanges(parent).changes(formattedParent).isEmpty,
       "parent selection changed the wrong files",
@@ -100,7 +103,7 @@ type E2e {
 
   # A dependency call returns the Changeset directly. Install gofmt in the
   # fixture to exercise Dagger's own generator and stale check as well.
-  let installed(ws: Workspace!, files: Directory!, format: String! = `["."]`): Workspace! {
+  let installed(ws: Workspace!, files: Directory!, settings: String! = ""): Workspace! {
     files
       .withDirectory(".tools", ws.directory("/", include: ["gofmt", "gomod"]))
       .withNewFile("dagger.toml", ```toml
@@ -108,7 +111,7 @@ type E2e {
         source = "./.tools/gofmt"
 
         [modules.gofmt.settings]
-        format = ${format}
+        ${settings}
       ```)
       .asWorkspace
   }
@@ -119,12 +122,88 @@ type E2e {
     checks[0]!.pass
   }
 
+  let preview(ws: Workspace!): Changeset! {
+    let roots = ws.artifacts.filterTypes(["Generator"]).dimensionKeys("gofmt-go-module")
+    let modules = gofmt.modules(ws)
+    changeset.withChangesets(
+      changes: roots.map { root => modules.get(key: root).generate(ws) },
+    )
+  }
+
+  """
+  A vendored module keeps its generator, but only the containing module's
+  own files can fail the stale check or change on apply.
+  """
+  vendoredModuleCheck(ws: Workspace!): Void @check {
+    let files = directory
+      .withNewFile("go.mod", "module example.com/root\n\ngo 1.27\n")
+      .withNewFile("root.go", "package root\n")
+      .withNewFile("pkg/vendor/x.go", "package   x\n")
+      .withNewFile("vendor/y/go.mod", "module example.com/y\n\ngo 1.27\n")
+      .withNewFile("vendor/y/y.go", "package   y\n")
+    # Discover the enclosing module and vendor/y without the fixture's
+    # installation under .tools, which has Go modules of its own.
+    let caller = installed(ws, files).withWorkdir("vendor")
+    let generators = caller.artifacts.filterTypes(["Generator"])
+    let roots = generators.dimensionKeys("gofmt-go-module")
+    assert(roots == [".", "vendor/y"], "unexpected roots: " + roots.join(", "))
+    let vendored = gofmt.modules(caller).get(key: "vendor/y")
+    assert(vendored.generate(caller).isEmpty, "vendored generator changed files")
+    let checks = caller.artifacts.filterTypes(["Check"])
+    assert(
+      checks.filterDimensionKeys("gofmt-go-module", ["vendor/y"]).asChecks.{{pass}}[0]!.pass,
+      "vendored module failed",
+    )
+    assert(
+      checks.filterDimensionKeys("gofmt-go-module", ["."]).asChecks.{{pass}}[0]!.pass == false,
+      "pkg/vendor passed",
+    )
+    let edits = preview(caller)
+    let expected = files.withNewFile("pkg/vendor/x.go", "package x\n")
+    let unexpected = files.withChanges(edits).changes(expected)
+    assert(unexpected.isEmpty, "unexpected preview:\n" + unexpected.asPatch.contents)
+    let before = caller.directory("/", exclude: [".tools", "dagger.toml"])
+    assert(before.changes(files).isEmpty, "check or preview changed files")
+    let applied = caller.withChanges(edits)
+    let after = applied.directory("/", exclude: [".tools", "dagger.toml"])
+    assert(after.changes(expected).isEmpty, "apply should format only pkg/vendor/x.go")
+    assert(preview(applied).isEmpty, "second preview changed files")
+    let clean = applied.artifacts.filterTypes(["Check"]).asChecks.{{pass}}
+    assert(clean.length == roots.length and clean.all { check => check.pass }, "stale check failed after apply")
+    let onlyDependency = installed(ws, files, `format = ["!."]`).withWorkdir("vendor")
+    assert(
+      onlyDependency.artifacts.filterTypes(["Generator"]).dimensionKeys("gofmt-go-module") == ["vendor/y"],
+      "expected only vendor/y",
+    )
+    assert(preview(onlyDependency).isEmpty and checkPasses(onlyDependency), "excluding root exposed vendor/y")
+    null
+  }
+
+  """
+  A nested module's vendor tree stays off limits even when discovery
+  starts inside it and another go.mod lies between it and the dependency.
+  """
+  nestedVendorCheck(ws: Workspace!): Void @check {
+    let files = source
+      .withNewFile("child/vendor/go.mod", "module example.com/vendor\n\ngo 1.27\n")
+      .withNewFile("child/vendor/broken.go", "invalid")
+      .withNewFile("child/vendor/y/sub/go.mod", "module example.com/sub\n\ngo 1.27\n")
+      .withNewFile("child/vendor/y/sub/broken.go", "invalid")
+    let caller = installed(ws, files).withWorkdir("child/vendor")
+    let roots = caller.artifacts.filterTypes(["Generator"]).dimensionKeys("gofmt-go-module")
+    assert(roots == ["child/vendor", "child/vendor/y/sub"], "unexpected roots: " + roots.join(", "))
+    assert(preview(caller).isEmpty, "generated changes in child/vendor")
+    let checks = caller.artifacts.filterTypes(["Check"]).asChecks.{{pass}}
+    assert(checks.length == 2 and checks.all { check => check.pass }, "syntax error in vendored code failed checking")
+    null
+  }
+
   """
   The stale check and preview leave the workspace alone. Applying the edits
   makes the next preview empty and the built-in check pass.
   """
   generationCheck(ws: Workspace!): Void @check {
-    let caller = installed(ws, source)
+    let caller = installed(ws, source, `format = ["."]`)
     let generators = caller.artifacts.filterTypes(["Generator"])
     assert(generators.dimensionKeys("gofmt-go-module") == ["."], "expected only the root generator")
     assert(checkPasses(caller) == false, "unformatted files passed the stale check")
@@ -158,7 +237,7 @@ type E2e {
       .withNewFile("lib/child/go.mod", "module example.com/child\n\ngo 1.27\n")
       .withNewFile("lib/child/child.go", "package   child\n")
       .withSymlink("child/child.go", "lib/alias.go")
-    let caller = installed(ws, files, `["lib", "!lib/child"]`)
+    let caller = installed(ws, files, `format = ["lib", "!lib/child"]`)
     let edits = gofmt.modules(caller).get(key: "lib").generate(caller)
     let expected = files.withNewFile("lib/lib.go", "package lib\n")
     assert(files.withChanges(edits).changes(expected).isEmpty, "expected only lib/lib.go to change")
@@ -170,9 +249,7 @@ type E2e {
   A parse error fails generation and checking even outside a package.
   """
   syntaxErrorCheck(ws: Workspace!): Void @check {
-    let caller = installed(ws, source)
-      .withNewFile("root.go", "package root\n")
-      .withNewFile("pkg/lib.go", "package lib\n\nvar X = 1\n")
+    let caller = installed(ws, formattedParent, `format = ["."]`)
       .withNewFile("testdata/broken.go", "package broken\nfunc (\n")
     let failure = {
       gofmt.modules(caller).get(key: ".").generate(caller).isEmpty
