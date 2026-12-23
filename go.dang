@@ -493,10 +493,29 @@ type Go {
     )
   }
 
+  # The directories that patterns of the generate setting match, in Dagger's
+  # own glob syntax, among those of the scan's tree of generate directories: a
+  # pattern selects the directories of the files `<pattern>/*.go` matches. The
+  # tree has every directory with a go:generate line, so it holds every key
+  # the setting is asked about, and the engine globs it once per pattern.
+  let generateDirectoriesMatching(scan: Directory!, patterns: [String!]!): [String!]! {
+    let tree = scan.directory("_discovery_generate_")
+    let empty: [String!]! = []
+    patterns.reduce(empty) { dirs, pattern =>
+      dirs + tree
+        .glob(pattern.trimSuffix("/") + "/*.go")
+        .filter { file => file.hasSuffix("/") == false }
+        .map { file =>
+          let dir = file.split("/").dropLast(1).join("/")
+          if (dir == "") { "." } else { dir }
+        }
+    }
+  }
+
   # The workspace paths among keys that the generate setting selects. Its
-  # patterns are looked up in gomod, shared by every module, only when there is
-  # a key to select among and a pattern of that kind to look up: "**" matches
-  # every directory with Go files, so it needs no lookup.
+  # patterns are looked up only when there is a key to select among and a
+  # pattern of that kind to look up: "**" matches every directory with Go
+  # files, so it needs no lookup.
   let generateSelected(ws: Workspace!, keys: [String!]!): [String!]! {
     if (keys.length == 0) {
       keys
@@ -506,10 +525,10 @@ type Go {
       let excluded = generate.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
       let everything = included.length == 0 or included.contains("**")
       let includeDirs = if (everything) { empty } else {
-        lib.goFileDirectories(ws, included)
+        generateDirectoriesMatching(discoveryScan(ws), included)
       }
       let excludeDirs = if (excluded.length == 0) { empty } else {
-        lib.goFileDirectories(ws, excluded)
+        generateDirectoriesMatching(discoveryScan(ws), excluded)
       }
       keys.filter { key =>
         (everything or includeDirs.contains(key)) and excludeDirs.contains(key) == false
@@ -1299,8 +1318,9 @@ type GoModule {
   let selectGenerate(ws: Workspace!, dirs: [String!]!): [String!]! {
     let included = generatePatterns.filter { p => p.hasPrefix("!") == false }
     let excluded = generatePatterns.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
-    let includeDirs = lib.goFileDirectories(ws, included)
-    let excludeDirs = lib.goFileDirectories(ws, excluded)
+    let scan = lib.scan(ws, generate: true)
+    let includeDirs = tool.generateDirectoriesMatching(scan, included)
+    let excludeDirs = tool.generateDirectoriesMatching(scan, excluded)
     dirs.filter { dir =>
       (included.length == 0 or includeDirs.any { match => match == dir })
         and excludeDirs.any { match => match == dir } == false

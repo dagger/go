@@ -3300,6 +3300,10 @@ type GoDev {
       "character class glob did not match",
     )
     assert(
+      go(generate: [root + "/**"]).module(ws, root).generateDirectories(ws) == dirs,
+      "trailing recursive glob did not match the directory and its children",
+    )
+    assert(
       go(generate: ["fixtures/**/version"]).module(ws, root).generateDirectories(ws) == [root + "/version"],
       "mid-path recursive glob did not match",
     )
