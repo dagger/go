@@ -471,6 +471,14 @@ type Go {
       and excluding.any { p => paths.any { at => selectedBy(at, [p]) == false } } == false
   }
 
+  # Whether a build exclusion covers a module root, and so every package of the
+  # module: a pattern selects its path and everything under it. A module at the
+  # workspace root is not judged this way, because "!." matches its root and
+  # none of the directories under it.
+  let buildExcluded(root: String!): Boolean! {
+    root != "." and build.any { p => p.hasPrefix("!") and pathMatches(root, p.trimPrefix("!")) }
+  }
+
   # A module's package lines, each split into its fields: "package", the module
   # root, the module-relative directory and the kinds. Split once per line:
   # each field taken is work for every package line, which counts on every
@@ -666,11 +674,18 @@ type Go {
     )
   }
 
+  # The roots of the modules that have a package line of kind g, as a scan's
+  # discovery index lists them.
+  let rootsWithGenerate(scan: Directory!): [String!]! {
+    let index = scan.file("_discovery_index_.json").asJson
+    JSON.decode(`${index.field(path: ["generators"]).contents}`) :: [String!]!
+  }
+
   # The roots of the modules, at or below the working directory (see
-  # moduleRootsHere), that have a package line of kind g: the discovery index
-  # lists them, so a plan reads only their lines.
+  # moduleRootsHere), that have a package line of kind g, so a plan reads only
+  # their lines.
   let generatorRoots(ws: Workspace!): [String!]! {
-    let withGenerate = JSON.decode(`${discoveryIndex(ws).field(path: ["generators"]).contents}`) :: [String!]!
+    let withGenerate = rootsWithGenerate(discoveryScan(ws))
     moduleRootsHere(ws).filter { root => withGenerate.contains(root) }
   }
 
@@ -1158,10 +1173,22 @@ type GoModule {
     # both follow it.
     let testing = skipTest(ws) == false
     let scan = tool.discoveryScan(ws)
-    let catalogue = tool.moduleCatalogue(scan, path, testing)
-    # In byte order already: discovery lists a module's packages by workspace path.
-    let paths = tool.packageKeys(ws, catalogue.lines, testing)
     let empty: [String!]! = []
+    # A module has no package to offer when the test setting leaves it out, a
+    # build exclusion covers it and no file of it has a go:generate line. All
+    # three are known without reading its catalogue, which is most of what
+    # asking such a module costs. The scan is still read, so that a failed one
+    # is still raised.
+    let idle = testing == false
+      and tool.buildExcluded(path)
+      and tool.rootsWithGenerate(scan).contains(path) == false
+    # In byte order already: discovery lists a module's packages by workspace path.
+    let catalogue = if (idle) { null } else {
+      tool.moduleCatalogue(scan, path, testing)
+    }
+    let paths = if (idle) { empty } else {
+      tool.packageKeys(ws, catalogue!.lines, testing)
+    }
     let records = if (testing == false) {
       # Build and generate can still offer packages in a module whose tests
       # are skipped; none of their test names need to be fetched.
@@ -1170,7 +1197,7 @@ type GoModule {
       # Both lists are in byte order. Select with a linear merge, avoiding a
       # search through every package record for each selected path.
       let next = 0
-      let selected = catalogue.packages.filter { pkg =>
+      let selected = catalogue!.packages.filter { pkg =>
         if (next < paths.length and pkg.directory == paths[next]!) {
           next = next + 1
           true
