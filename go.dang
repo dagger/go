@@ -665,16 +665,11 @@ type Go {
   """
   generators(ws: Workspace!): GoGenerators! {
     let empty: [String!]! = []
-    let modules = generatorRoots(ws).map { root =>
-      let candidates = generateCandidates(ws, root)
-      let inputs = goModule(ws, root).generatorInputs(ws, candidates)
-      GoGeneratorModule(
-        keys: if (inputs.failure != null) { candidates } else {
-          inputs.directories.map { dir => dir.path }
-        },
-        generation: inputs,
-      )
-    }
+    # Preparing a module's inputs copies its source, so the modules are
+    # prepared at once: the fields of {{ }} run at once, and map is serial.
+    let modules = generatorRoots(ws)
+      .map { root => goModule(ws, root) }.{{generatorModule(ws)}}
+      .map { prepared => prepared.generatorModule }
     GoGenerators(
       paths: sorted(modules.reduce(empty) { keys, mod => keys + mod.keys }),
       mountPath: workspaceMountPath,
@@ -1576,6 +1571,21 @@ type GoModule {
   """
   let generateExec(ws: Workspace!, dirs: [String!]!): Container! {
     generateExecFrom(prepareGeneration(ws, dirs))
+  }
+
+  # This module's share of Go.generators.
+  let generatorModule(ws: Workspace!): GoGeneratorModule! {
+    let candidates = tool.generateCandidates(ws, path)
+    let inputs = generatorInputs(ws, candidates)
+    # A source is copied when it is first asked for, which would otherwise be
+    # as Go.generators returns, one module after another. Ask here.
+    if (inputs.source != null) { inputs.source!.id }
+    GoGeneratorModule(
+      keys: if (inputs.failure != null) { candidates } else {
+        inputs.directories.map { dir => dir.path }
+      },
+      generation: inputs,
+    )
   }
 
   # The generation inputs of the directories that may have a generator (the
