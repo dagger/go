@@ -3300,6 +3300,10 @@ type GoDev {
       "character class glob did not match",
     )
     assert(
+      go(generate: [root + "/**"]).module(ws, root).generateDirectories(ws) == dirs,
+      "trailing recursive glob did not match the directory and its children",
+    )
+    assert(
       go(generate: ["fixtures/**/version"]).module(ws, root).generateDirectories(ws) == [root + "/version"],
       "mid-path recursive glob did not match",
     )
@@ -3331,6 +3335,49 @@ type GoDev {
       go(generate: ["!."]).module(rooted, ".", findUp: false).generateDirectories(rooted).length == 0,
       "root exclusion failed",
     )
+    null
+  }
+
+  let listedPackages(tool: Go!, ws: Workspace!, root: String!): [String!]! {
+    tool.module(ws, root, findUp: false).packages(ws).keys
+  }
+
+  """
+  A module a build exclusion covers, with nothing else selected, has no
+  package, which is answered without reading its catalogue. The test and
+  generate settings still bring its packages back, and a failed scan is still
+  raised.
+  """
+  excludedModuleCheck: Void @check {
+    let ws = directory
+      .withNewFile("app/go.mod", "module example.com/app\n\ngo 1.27.3\n")
+      .withNewFile("app/main.go", "package main\n\nfunc main() {}\n")
+      .withNewFile("app/main_test.go", "package main\n\nimport \"testing\"\n\nfunc TestApp(t *testing.T) {}\n")
+      .withNewFile("app/gen/go.mod", "module example.com/app/gen\n\ngo 1.27.3\n")
+      .withNewFile("app/gen/main.go", "package main\n\n//go:generate go version\nfunc main() {}\n")
+      .asWorkspace
+    let excluding = go(version: "1.27.3", test: ["none"], build: ["!app/**"])
+    assert(
+      listedPackages(go(version: "1.27.3", test: ["none"]), ws, "app") == ["app"],
+      "the fixture has no main package to exclude",
+    )
+    assert(listedPackages(excluding, ws, "app").length == 0, "an excluded module listed a package")
+    assert(listedPackages(excluding, ws, "app/gen") == ["app/gen"], "a generate directory of an excluded module was lost")
+    let unselected = go(version: "1.27.3", test: ["none"], build: ["!app/**"], generate: ["none"])
+    assert(listedPackages(unselected, ws, "app/gen").length == 0, "an unselected generate directory was listed")
+    let tested = go(version: "1.27.3", test: ["app"], build: ["!app/**"])
+    assert(listedPackages(tested, ws, "app") == ["app"], "the tests of an excluded module were lost")
+    let failed = {
+      listedPackages(
+        go(version: "1.27.3", test: ["none"], build: ["!app/**"], goflags: "'"),
+        ws,
+        "app",
+      )
+      "no failure"
+    } rescue {
+      err: Error! => "raised"
+    }
+    assert(failed == "raised", "an excluded module hid a failed scan")
     null
   }
 
