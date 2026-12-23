@@ -127,6 +127,13 @@ var downloadEnv = []string{
 	"GOINSECURE", "GOVCS", "GOAUTH", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT",
 }
 
+// exportGoProxy is the line of a download's script that sets the GOPROXY it
+// uses when nothing else does, spelled as gomod's retryingGoProxy: a proxy
+// error is retried on the proxy before the origin is asked. The script sets
+// it, not the container: an engine gives its containers the GOPROXY of its
+// network, but never over a variable the container sets itself.
+const exportGoProxy = "export GOPROXY=\"${GOPROXY:-https://proxy.golang.org|https://proxy.golang.org/|direct}\"\n"
+
 // downloader downloads, once each, the module versions in sums whose zips a
 // build reads. public runs a public module's download: the build's toolchain
 // with downloadEnv alone. private runs one the go command fetches directly,
@@ -1027,7 +1034,8 @@ func downloadModule(ctr *dagger.Container, hdr *dagger.Directory, gomodcache str
 	meta := strings.TrimSuffix(zipPath(e), ".zip")
 	script := "set -e\nmkdir -p " + shQuote(modCacheDir+"/"+moduleDirName(e)) + " /gobuild/empty\n" +
 		"c=" + shQuote(gomodcache) + "\n" +
-		"[ ! -d \"$c/cache/download\" ] || [ \"$c\" -ef " + modCacheDir + " ] || export GOPROXY=\"file://$c/cache/download,${GOPROXY:-https://proxy.golang.org,direct}\"\n" +
+		exportGoProxy +
+		"[ ! -d \"$c/cache/download\" ] || [ \"$c\" -ef " + modCacheDir + " ] || export GOPROXY=\"file://$c/cache/download,$GOPROXY\"\n" +
 		"export GOMODCACHE=" + modCacheDir + " GOFLAGS=-modcacherw GOTOOLCHAIN=local GOWORK=off GOSUMDB=off\n" +
 		"cd /gobuild/empty\ngo mod download -x -json " + shQuote(q) + " >/gobuild/download.json 2>/gobuild/download.log || { cat /gobuild/download.json /gobuild/download.log >&2; exit 1; }\n" +
 		"[ \"$(cat " + shQuote(modCacheDir+"/"+meta+".ziphash") + ")\" = " + shQuote(e.zip) + " ] || { echo " +

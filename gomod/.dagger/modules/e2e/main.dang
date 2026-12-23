@@ -518,6 +518,32 @@ type E2e {
   }
 
   """
+  The retrying GOPROXY is only a default: the GOPROXY an engine gives its
+  containers, which is in a process's environment but not among the
+  container's variables, wins over it, and so do the container's own variable
+  and what go env -w wrote in it.
+  """
+  goProxyDefaultCheck: Void @check {
+    let base = container.from(gomod.toolImage).withoutEntrypoint
+    let retrying = gomod.retryingGoProxy("https://proxy.golang.org")
+    let plain = gomod.withGoCaches(base)
+    assert(goProxyOf(plain, "") == retrying, "downloads don't retry by default: " + goProxyOf(plain, ""))
+    assert(goProxyOf(plain, "GOPROXY=http://engine ") == "http://engine", "the default won over the engine's GOPROXY")
+    let own = gomod.withGoCaches(base.withEnvVariable("GOPROXY", "http://own"))
+    assert(goProxyOf(own, "") == "http://own", "the container's own GOPROXY was lost")
+    let configured = gomod.withGoCaches(base.withExec(["go", "env", "-w", "GOPROXY=http://file"]))
+    assert(goProxyOf(configured, "") == "http://file", "what go env -w wrote was lost")
+    null
+  }
+
+  """
+  The GOPROXY the go command uses in ctr, run with processEnv, such as "A=b ".
+  """
+  let goProxyOf(ctr: Container!, processEnv: String!): String! {
+    ctr.withExec(["sh", "-c", processEnv + "go env GOPROXY"]).stdout.trimSpace
+  }
+
+  """
   The image a download that falls back to a module's origin runs again in
   has the version control commands the go command fetches public modules
   with, and the Go of scannerVersion: a bump of one without the other

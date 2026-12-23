@@ -335,7 +335,7 @@ type Gomod {
     container
       .from(toolImage)
       # The same download retry as withGoCaches.
-      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withNewFile(goDefaultsFile, goDefaults)
       .withoutEntrypoint
       .withFile("/usr/local/bin/go-includes", includesHelperBinary(hostPlatform))
   }
@@ -374,7 +374,7 @@ type Gomod {
     let target = platform.split("/")
     container.from(toolImage)
       # The same download retry as withGoCaches.
-      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withNewFile(goDefaultsFile, goDefaults)
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
       .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
       .withoutEntrypoint
@@ -529,7 +529,7 @@ type Gomod {
     container
       .from(toolImage)
       # The same download retry as withGoCaches.
-      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      .withNewFile(goDefaultsFile, goDefaults)
       .withEnvVariable("CGO_ENABLED", "0")
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
       .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
@@ -758,20 +758,32 @@ type Gomod {
   in the workspace warms one download cache and one build cache rather than
   one each.
 
-  Module downloads also retry (retryingGoProxy). A container that sets its own
-  GOPROXY keeps it.
+  Module downloads also retry (goDefaults), unless the container sets its own
+  GOPROXY, as a variable or with go env -w.
   """
   withGoCaches(ctr: Container!): Container! {
-    let cached = ctr
+    ctr
       .withMountedCache("/go/pkg/mod", cacheVolume("go-mod"))
       .withEnvVariable("GOMODCACHE", "/go/pkg/mod")
       .withMountedCache("/root/.cache/go-build", cacheVolume("go-build"))
       .withEnvVariable("GOCACHE", "/root/.cache/go-build")
-    if ((ctr.envVariable("GOPROXY") ?? "") == "") {
-      cached.withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
-    } else {
-      cached
-    }
+      .withNewFile(goDefaultsFile, goDefaults)
+  }
+
+  """
+  The go command's own defaults, in the golang images' GOROOT. A Go installed
+  elsewhere doesn't read it, and downloads without the retry.
+  """
+  let goDefaultsFile: String! = "/usr/local/go/go.env"
+
+  """
+  The defaults Go ships, with a GOPROXY that retries. The go command reads any
+  environment variable, and what go env -w wrote, before these: an engine
+  gives its containers the GOPROXY of its network, but never over a variable
+  the container sets itself.
+  """
+  let goDefaults: String! {
+    "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=auto\n"
   }
 
   """
