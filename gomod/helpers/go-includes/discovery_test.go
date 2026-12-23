@@ -371,6 +371,56 @@ func TestDiscoveryIndexListsModulesWithGenerate(t *testing.T) {
 	}
 }
 
+func TestDiscoveryGenerateTreeHoldsTheGenerateDirectories(t *testing.T) {
+	root := writeTree(t, map[string]string{
+		"go.mod":              "module example.com/root\n\ngo 1.26.1\n",
+		"a.go":                "package root\n",
+		"b.go":                "package root\n\n//go:generate go version\n",
+		"c.go":                "package root\n\n//go:generate go env\n",
+		"plain/plain.go":      "package plain\n\n// go:generate go version\n",
+		"sub/go.mod":          "module example.com/sub\n\ngo 1.26.1\n",
+		"sub/pkg/pkg_test.go": "package pkg\n\n//go:generate\tgo version\n",
+		// Go's package patterns leave testdata out, but go generate runs
+		// there when the directory is named.
+		"testdata/gen/gen.go": "package gen\n\n//go:generate go version\n",
+	})
+	// Discovery's listing and the generate scan write the same tree.
+	for _, mode := range [][]string{{"--test"}, {"--generate"}} {
+		output := t.TempDir()
+		if err := runAll(append(mode, "--root", root, "--output-dir", output)); err != nil {
+			t.Fatal(err)
+		}
+		tree := os.DirFS(filepath.Join(output, discoveryGenerateDir))
+		var got []string
+		if err := fs.WalkDir(tree, ".", func(p string, d fs.DirEntry, err error) error {
+			if err == nil && !d.IsDir() {
+				got = append(got, p)
+			}
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		want := []string{"b.go", "sub/pkg/pkg_test.go", "testdata/gen/gen.go"}
+		if !slices.Equal(got, want) {
+			t.Errorf("%v: generate tree = %q; want %q", mode, got, want)
+		}
+	}
+
+	// A workspace with no go:generate line still has a tree to search.
+	root = writeTree(t, map[string]string{
+		"go.mod": "module example.com/none\n\ngo 1.26.1\n",
+		"a.go":   "package none\n",
+	})
+	output := t.TempDir()
+	if err := runAll([]string{"--root", root, "--output-dir", output}); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(filepath.Join(output, discoveryGenerateDir))
+	if err != nil || len(entries) != 0 {
+		t.Errorf("generate tree without go:generate lines = %v, %v; want an empty directory", entries, err)
+	}
+}
+
 type completeDiscoveryCatalog struct {
 	Roots      []string
 	Generators []string
