@@ -14,7 +14,7 @@ source = ".dagger/modules/go-dev"
 main = true
 
 # Each tool's suite is installed under a <tool>-checks key, so one `dagger
-# check` runs all four and prefixes each check with the tool it belongs to.
+# check` runs all five and prefixes each check with the tool it belongs to.
 # The key is what prefixes; "e2e" would kebab-case into "e-2-e".
 #
 # The "./" is required. A source that holds a "." but does not start with one
@@ -28,6 +28,9 @@ source = "./golangci-lint/.dagger/modules/e2e"
 
 [modules.staticcheck-checks]
 source = "./staticcheck/.dagger/modules/e2e"
+
+[modules.gofmt-checks]
+source = "./gofmt/.dagger/modules/e2e"
 
 [sdks.dang]
 module = "dang-sdk"
@@ -65,6 +68,16 @@ clients = ["./gomod"]
 is-module = true
 name = "e2e"
 clients = ["./staticcheck"]
+
+[sdks.dang.scopes."gofmt"]
+is-module = true
+name = "gofmt"
+clients = ["./gomod"]
+
+[sdks.dang.scopes."gofmt/.dagger/modules/e2e"]
+is-module = true
+name = "e2e"
+clients = ["./gofmt"]
 
 [sdks.go]
 module = "go-sdk"
