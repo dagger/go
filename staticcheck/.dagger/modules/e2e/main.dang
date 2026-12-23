@@ -299,6 +299,25 @@ type E2e {
     null
   }
 
+  let selectedLint(client: Container!, project: String!, exitCode: Int!): String! {
+    let result = client.withExec(
+      ["/dev/.dagger/dagger", "--progress=report", "check", "--generated=false", "--staticcheck-project=" + project],
+      expect: ANY,
+      daggerInDaggerNewSession: true,
+    )
+    let report = result.stdout + result.stderr
+    let checks = report.split("\n").map { line => line.trimSpace }.filter { line =>
+      line.hasPrefix("✔ dag://?check=") or line.hasPrefix("✘ dag://?check=")
+    }
+    let status = if (exitCode == 0) { "✔" } else { "✘" }
+    let expected = status + " dag://?check=lint&staticcheck-project=" + project + " "
+    assert(
+      result.exitCode == exitCode and checks.length == 1 and checks[0]!.hasPrefix(expected),
+      `expected only ${status} lint for ${project} (exit ${exitCode}), got exit ${result.exitCode}:` + "\n" + report,
+    )
+    report
+  }
+
   """
   Workspace settings expose the root to CLI selection. Only that project
   reports the invalid regexp.
@@ -307,7 +326,9 @@ type E2e {
     let client = container
       .from("alpine:3.23")
       .withEnvVariable("NO_COLOR", "1")
-      .withDirectory("/source", ws.directory("/"))
+      .withDirectory("/source", ws.directory("/", exclude: [".git"]))
+      # Staticcheck and its ../gomod dependency need a common repository root.
+      .withNewFile("/source/.git/HEAD", "ref: refs/heads/main\n")
       .withDirectory("/work", hugo.withNewFile("main.go", brokenPackage))
       .withNewFile("/work/.git/HEAD", "ref: refs/heads/main\n")
       .withNewFile(
@@ -315,17 +336,12 @@ type E2e {
         "[modules.staticcheck]\nsource = \"/source/staticcheck\"\n[modules.staticcheck.settings]\nincludeUnconfigured = true\n",
       )
       .withWorkdir("/work")
-    let args = ["/dev/.dagger/dagger", "--progress=report", "check", "--generated=false"]
-    let root = client.withExec(
-      args + ["--staticcheck-project=."],
-      expect: ANY,
-      daggerInDaggerNewSession: true,
+    let report = selectedLint(client, ".", exitCode: 1)
+    assert(
+      report.split("\n").any { line => line.contains(" main.go:") and line.contains("SA1000") },
+      "missing the root diagnostic:\n" + report,
     )
-    let report = root.stdout + root.stderr
-    assert(root.exitCode == 1 and report.contains("SA1000"), "missing the root diagnostic:\n" + report)
-    client
-      .withExec(args + ["--staticcheck-project=tpl/internal/go_templates"], daggerInDaggerNewSession: true)
-      .sync
+    selectedLint(client, "tpl/internal/go_templates", exitCode: 0)
     null
   }
 
