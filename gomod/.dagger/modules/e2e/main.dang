@@ -518,29 +518,39 @@ type E2e {
   }
 
   """
-  The retrying GOPROXY is only a default: the GOPROXY an engine gives its
-  containers, which is in a process's environment but not among the
-  container's variables, wins over it, and so do the container's own variable
-  and what go env -w wrote in it.
+  Downloads retry only where nothing set a GOPROXY: the one an engine gives
+  its containers, which is in a process's environment but not among the
+  container's variables, wins, and so do the container's own variable, what
+  go env -w wrote and the image's go.env, whose other settings stay. Go 1.20
+  has no go.env. An image go env -w can't write in still works.
   """
   goProxyDefaultCheck: Void @check {
     let base = container.from(gomod.toolImage).withoutEntrypoint
     let retrying = gomod.retryingGoProxy("https://proxy.golang.org")
     let plain = gomod.withGoCaches(base)
-    assert(goProxyOf(plain, "") == retrying, "downloads don't retry by default: " + goProxyOf(plain, ""))
-    assert(goProxyOf(plain, "GOPROXY=http://engine ") == "http://engine", "the default won over the engine's GOPROXY")
-    let own = gomod.withGoCaches(base.withEnvVariable("GOPROXY", "http://own"))
-    assert(goProxyOf(own, "") == "http://own", "the container's own GOPROXY was lost")
-    let configured = gomod.withGoCaches(base.withExec(["go", "env", "-w", "GOPROXY=http://file"]))
-    assert(goProxyOf(configured, "") == "http://file", "what go env -w wrote was lost")
+    assertGoEnv(plain, "", "GOPROXY", retrying)
+    assertGoEnv(plain, "GOPROXY=http://engine ", "GOPROXY", "http://engine")
+    assertGoEnv(gomod.withGoCaches(container.from("golang:1.20-alpine")), "", "GOPROXY", retrying)
+    assertGoEnv(gomod.withGoCaches(base.withEnvVariable("GOPROXY", "http://own")), "", "GOPROXY", "http://own")
+    assertGoEnv(gomod.withGoCaches(base.withExec(["go", "env", "-w", "GOPROXY=off"])), "", "GOPROXY", "off")
+    let configured = base.withNewFile("/usr/local/go/go.env", "GOPROXY=http://image\nGOSUMDB=sum.example.com\n")
+    assertGoEnv(gomod.withGoCaches(configured), "", "GOPROXY", "http://image")
+    let sumDB = base.withNewFile("/usr/local/go/go.env", "GOPROXY=https://proxy.golang.org,direct\nGOSUMDB=sum.example.com\n")
+    assertGoEnv(gomod.withGoCaches(sumDB), "", "GOPROXY", retrying)
+    assertGoEnv(gomod.withGoCaches(sumDB), "", "GOSUMDB", "sum.example.com")
+    let homeless = base.withEnvVariable("HOME", "/nowhere").withUser("1234:1234")
+    assertGoEnv(gomod.withGoCaches(homeless), "", "GOPROXY", "https://proxy.golang.org,direct")
     null
   }
 
   """
-  The GOPROXY the go command uses in ctr, run with processEnv, such as "A=b ".
+  Asserts the setting the go command uses in ctr, run with processEnv, such
+  as "A=b ".
   """
-  let goProxyOf(ctr: Container!, processEnv: String!): String! {
-    ctr.withExec(["sh", "-c", processEnv + "go env GOPROXY"]).stdout.trimSpace
+  let assertGoEnv(ctr: Container!, processEnv: String!, name: String!, want: String!): Void {
+    let got = ctr.withExec(["sh", "-c", processEnv + "go env " + name]).stdout.trimSpace
+    assert(got == want, name + " is " + got + ", not " + want)
+    null
   }
 
   """

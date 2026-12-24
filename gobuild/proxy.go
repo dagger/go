@@ -192,7 +192,7 @@ func downloadMeta(ctr *dagger.Container, e sumEntry) *dagger.Directory {
 	q := e.path + "@" + e.version
 	meta := strings.TrimSuffix(zipPath(e), ".zip")
 	script := "set -e\nmkdir -p /gobuild/empty\n" +
-		exportGoProxy +
+		retryGoProxy +
 		"export GOMODCACHE=" + modCacheDir + " GOFLAGS=-modcacherw GOTOOLCHAIN=local GOWORK=off GOSUMDB=off\n" +
 		"cd /gobuild/empty\ngo list -m -json " + shQuote(q) + " >/gobuild/meta.json 2>/gobuild/meta.log || { cat /gobuild/meta.json /gobuild/meta.log >&2; exit 1; }\n" +
 		"[ -f " + shQuote(modCacheDir+"/"+meta+".mod") + " ] || { echo " + shQuote(q+": no go.mod downloaded") + " >&2; exit 1; }\n" +

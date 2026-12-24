@@ -1123,6 +1123,30 @@ type GoDev {
   }
 
   """
+  A build's plan, which may download, retries downloads as gomod's containers
+  do, and uses the GOPROXY of a base that has one. The base's go command
+  stamps the binary, as in planReuseCheck, with which one planned it.
+  """
+  planGoProxyCheck: Void @check {
+    let stamping = container
+      .from("golang:1.27.3-alpine")
+      .withNewFile(
+        "/stamp/go",
+        "#!/bin/sh\nif [ \"$1\" = build ]; then\n\tfor a in \"$@\"; do\n\t\tif [ \"$a\" = -n ]; then\n\t\t\tcase $(/usr/local/go/bin/go env GOPROXY) in\n\t\t\t'https://proxy.golang.org|https://proxy.golang.org/|direct') s=retrying ;;\n\t\t\toff) s=own ;;\n\t\t\t*) s=other ;;\n\t\t\tesac\n\t\t\tshift\n\t\t\texec /usr/local/go/bin/go build \"-ldflags=-X main.stamp=$s\" \"$@\"\n\t\tfi\n\tdone\nfi\nexec /usr/local/go/bin/go \"$@\"\n",
+        permissions: 493,
+      )
+      .withEnvVariable("PATH", "/stamp:/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+    let ws = directory
+      .withNewFile("go.mod", "module example.com/reuse\n\ngo 1.27\n")
+      .withNewFile("main.go", "package main\n\nimport \"fmt\"\n\nvar stamp string\n\nfunc main() { fmt.Println(stamp) }\n")
+    let default = stampedSaid(stamping, ws)
+    assert(default == "retrying\n", "a plan's downloads use this GOPROXY: " + default)
+    let own = stampedSaid(stamping.withExec(["go", "env", "-w", "GOPROXY=off"]), ws)
+    assert(own == "own\n", "a plan with a base whose GOPROXY is off uses this one: " + own)
+    null
+  }
+
+  """
   A build reads only the source of the packages it may load: an edit of a
   file another package embeds leaves its plan as it was, where the plan
   used to read every file of the workspace that isn't Go. The base's go
@@ -2279,6 +2303,14 @@ type GoDev {
       .sync
     let empty = tool.moduleProxy(goSum: directory.withNewFile("go.sum", "").file("go.sum")).entries
     assert(empty.length == 0, "an empty go.sum's proxy holds " + empty.join(", "))
+    # What go env -w wrote in the base counts, as a variable does.
+    let noProxy = {
+      go(base: image.withExec(["go", "env", "-w", "GOPROXY=off"])).moduleProxy(goSum: tidied.file("go.sum")).entries
+      "no failure"
+    } rescue {
+      err: Error => err.message
+    }
+    assert(noProxy.contains("GOPROXY=off"), "a base whose GOPROXY is off downloaded: " + noProxy)
     let badZip = {
       tool.moduleProxy(goSum: directory.withNewFile("go.sum", "gopkg.in/yaml.v3 v3.0.1 h1:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU=\n").file("go.sum")).entries
       "no failure"

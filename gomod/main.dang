@@ -334,8 +334,9 @@ type Gomod {
     # can pull from the remote cache.
     container
       .from(toolImage)
-      # The same download retry as withGoCaches.
-      .withNewFile(goDefaultsFile, goDefaults)
+      # The same download retry as withGoCaches. The image is pinned by digest,
+      # so it has no Go configuration of its own to keep.
+      .withNewFile("/root/.config/go/env", "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\n")
       .withoutEntrypoint
       .withFile("/usr/local/bin/go-includes", includesHelperBinary(hostPlatform))
   }
@@ -373,8 +374,9 @@ type Gomod {
   includesHelperBinaryFrom(source: Directory!, platform: String!): File! {
     let target = platform.split("/")
     container.from(toolImage)
-      # The same download retry as withGoCaches.
-      .withNewFile(goDefaultsFile, goDefaults)
+      # The same download retry as withGoCaches. The image is pinned by digest,
+      # so it has no Go configuration of its own to keep.
+      .withNewFile("/root/.config/go/env", "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\n")
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
       .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
       .withoutEntrypoint
@@ -528,8 +530,9 @@ type Gomod {
     let target = platform.split("/")
     container
       .from(toolImage)
-      # The same download retry as withGoCaches.
-      .withNewFile(goDefaultsFile, goDefaults)
+      # The same download retry as withGoCaches. The image is pinned by digest,
+      # so it has no Go configuration of its own to keep.
+      .withNewFile("/root/.config/go/env", "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\n")
       .withEnvVariable("CGO_ENABLED", "0")
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
       .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
@@ -758,32 +761,36 @@ type Gomod {
   in the workspace warms one download cache and one build cache rather than
   one each.
 
-  Module downloads also retry (goDefaults), unless the container sets its own
-  GOPROXY, as a variable or with go env -w.
+  Module downloads also retry (withGoProxyRetry).
   """
   withGoCaches(ctr: Container!): Container! {
-    ctr
+    withGoProxyRetry(ctr)
       .withMountedCache("/go/pkg/mod", cacheVolume("go-mod"))
       .withEnvVariable("GOMODCACHE", "/go/pkg/mod")
       .withMountedCache("/root/.cache/go-build", cacheVolume("go-build"))
       .withEnvVariable("GOCACHE", "/root/.cache/go-build")
-      .withNewFile(goDefaultsFile, goDefaults)
   }
 
   """
-  The go command's own defaults, in the golang images' GOROOT. A Go installed
-  elsewhere doesn't read it, and downloads without the retry.
-  """
-  let goDefaultsFile: String! = "/usr/local/go/go.env"
+  A container whose module downloads retry (retryingGoProxy) where nothing
+  set a GOPROXY: neither the image's Go configuration nor its go.env, nor,
+  when it runs, a variable of the container or the GOPROXY the engine gives
+  its containers. So it is written as go env -w writes it, which any
+  variable wins over, and only over Go's stock default.
 
+  An image that go env -w can't write in, such as one whose user has no home
+  directory, downloads without the retry.
   """
-  The defaults Go ships, with a GOPROXY that retries. The go command reads any
-  environment variable, and what go env -w wrote, before these: an engine
-  gives its containers the GOPROXY of its network, but never over a variable
-  the container sets itself.
-  """
-  let goDefaults: String! {
-    "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\nGOSUMDB=sum.golang.org\nGOTOOLCHAIN=auto\n"
+  let withGoProxyRetry(ctr: Container!): Container! {
+    ctr.withExec(
+      [
+        "sh", "-c",
+        "[ \"$(unset GOPROXY; cd / && GOTOOLCHAIN=local go env GOPROXY)\" != https://proxy.golang.org,direct ] || go env -w \"GOPROXY=$0\" || true",
+        retryingGoProxy("https://proxy.golang.org"),
+      ],
+      disableDaggerInDagger: true,
+      noInit: true,
+    )
   }
 
   """

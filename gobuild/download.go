@@ -127,12 +127,16 @@ var downloadEnv = []string{
 	"GOINSECURE", "GOVCS", "GOAUTH", "GIT_SSH_COMMAND", "GIT_TERMINAL_PROMPT",
 }
 
-// exportGoProxy is the line of a download's script that sets the GOPROXY it
-// uses when nothing else does, spelled as gomod's retryingGoProxy: a proxy
-// error is retried on the proxy before the origin is asked. The script sets
-// it, not the container: an engine gives its containers the GOPROXY of its
-// network, but never over a variable the container sets itself.
-const exportGoProxy = "export GOPROXY=\"${GOPROXY:-https://proxy.golang.org|https://proxy.golang.org/|direct}\"\n"
+// retryGoProxy is the start of a script that runs go commands that may
+// download: it exports the GOPROXY they would use, or where that is Go's stock
+// default, gomod's retryingGoProxy, which asks the proxy again after an error
+// before it asks the origin. It asks the go command, so any GOPROXY that
+// something set wins: the engine's, which it gives its containers' processes,
+// a variable of the container, or its Go configuration. It asks outside the
+// module, whose go.mod could have it switch toolchains, which downloads.
+const retryGoProxy = "GOPROXY=$(cd / && GOTOOLCHAIN=local go env GOPROXY)\n" +
+	"[ \"$GOPROXY\" != https://proxy.golang.org,direct ] || GOPROXY='https://proxy.golang.org|https://proxy.golang.org/|direct'\n" +
+	"export GOPROXY\n"
 
 // downloader downloads, once each, the module versions in sums whose zips a
 // build reads. public runs a public module's download: the build's toolchain
@@ -1034,7 +1038,7 @@ func downloadModule(ctr *dagger.Container, hdr *dagger.Directory, gomodcache str
 	meta := strings.TrimSuffix(zipPath(e), ".zip")
 	script := "set -e\nmkdir -p " + shQuote(modCacheDir+"/"+moduleDirName(e)) + " /gobuild/empty\n" +
 		"c=" + shQuote(gomodcache) + "\n" +
-		exportGoProxy +
+		retryGoProxy +
 		"[ ! -d \"$c/cache/download\" ] || [ \"$c\" -ef " + modCacheDir + " ] || export GOPROXY=\"file://$c/cache/download,$GOPROXY\"\n" +
 		"export GOMODCACHE=" + modCacheDir + " GOFLAGS=-modcacherw GOTOOLCHAIN=local GOWORK=off GOSUMDB=off\n" +
 		"cd /gobuild/empty\ngo mod download -x -json " + shQuote(q) + " >/gobuild/download.json 2>/gobuild/download.log || { cat /gobuild/download.json /gobuild/download.log >&2; exit 1; }\n" +
