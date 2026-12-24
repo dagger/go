@@ -334,8 +334,9 @@ type Gomod {
     # can pull from the remote cache.
     container
       .from(toolImage)
-      # The same download retry as withGoCaches.
-      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      # The same download retry as withGoCaches. The image is pinned by digest,
+      # so it has no Go configuration of its own to keep.
+      .withNewFile("/root/.config/go/env", "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\n")
       .withoutEntrypoint
       .withFile("/usr/local/bin/go-includes", includesHelperBinary(hostPlatform))
   }
@@ -373,8 +374,9 @@ type Gomod {
   includesHelperBinaryFrom(source: Directory!, platform: String!): File! {
     let target = platform.split("/")
     container.from(toolImage)
-      # The same download retry as withGoCaches.
-      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      # The same download retry as withGoCaches. The image is pinned by digest,
+      # so it has no Go configuration of its own to keep.
+      .withNewFile("/root/.config/go/env", "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\n")
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
       .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
       .withoutEntrypoint
@@ -528,8 +530,9 @@ type Gomod {
     let target = platform.split("/")
     container
       .from(toolImage)
-      # The same download retry as withGoCaches.
-      .withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
+      # The same download retry as withGoCaches. The image is pinned by digest,
+      # so it has no Go configuration of its own to keep.
+      .withNewFile("/root/.config/go/env", "GOPROXY=" + retryingGoProxy("https://proxy.golang.org") + "\n")
       .withEnvVariable("CGO_ENABLED", "0")
       .withEnvVariable("GOOS", target.takeFirst(1).join(""))
       .withEnvVariable("GOARCH", target.takeFirst(2).takeLast(1).join(""))
@@ -758,20 +761,36 @@ type Gomod {
   in the workspace warms one download cache and one build cache rather than
   one each.
 
-  Module downloads also retry (retryingGoProxy). A container that sets its own
-  GOPROXY keeps it.
+  Module downloads also retry (withGoProxyRetry).
   """
   withGoCaches(ctr: Container!): Container! {
-    let cached = ctr
+    withGoProxyRetry(ctr)
       .withMountedCache("/go/pkg/mod", cacheVolume("go-mod"))
       .withEnvVariable("GOMODCACHE", "/go/pkg/mod")
       .withMountedCache("/root/.cache/go-build", cacheVolume("go-build"))
       .withEnvVariable("GOCACHE", "/root/.cache/go-build")
-    if ((ctr.envVariable("GOPROXY") ?? "") == "") {
-      cached.withEnvVariable("GOPROXY", retryingGoProxy("https://proxy.golang.org"))
-    } else {
-      cached
-    }
+  }
+
+  """
+  A container whose module downloads retry (retryingGoProxy) where nothing
+  set a GOPROXY: neither the image's Go configuration nor its go.env, nor,
+  when it runs, a variable of the container or the GOPROXY the engine gives
+  its containers. So it is written as go env -w writes it, which any
+  variable wins over, and only over Go's stock default.
+
+  An image that go env -w can't write in, such as one whose user has no home
+  directory, downloads without the retry.
+  """
+  let withGoProxyRetry(ctr: Container!): Container! {
+    ctr.withExec(
+      [
+        "sh", "-c",
+        "[ \"$(unset GOPROXY; cd / && GOTOOLCHAIN=local go env GOPROXY)\" != https://proxy.golang.org,direct ] || go env -w \"GOPROXY=$0\" || true",
+        retryingGoProxy("https://proxy.golang.org"),
+      ],
+      disableDaggerInDagger: true,
+      noInit: true,
+    )
   }
 
   """
