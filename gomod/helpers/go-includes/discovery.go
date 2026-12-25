@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
+	"go/ast"
 	"go/build"
 	"go/build/constraint"
 	"go/doc"
@@ -341,9 +343,27 @@ func runnableExamples(file string, src []byte) (map[string]bool, bool) {
 	return runnable, true
 }
 
+// declaredFuncs is the names of a file's top-level functions, without its
+// methods. A file that does not parse reports false, for go test to report it.
+func declaredFuncs(file string, src []byte) (map[string]bool, bool) {
+	f, err := parser.ParseFile(token.NewFileSet(), file, src, parser.SkipObjectResolution)
+	if err != nil {
+		return nil, false
+	}
+	declared := map[string]bool{}
+	for _, decl := range f.Decls {
+		if fn, ok := decl.(*ast.FuncDecl); ok && fn.Recv == nil {
+			declared[fn.Name.Name] = true
+		}
+	}
+	return declared, true
+}
+
 // fileKinds is what one Go file marks its directory as: "t", "m" and "g", as
 // discoveryModule describes them, and the test names encountered in source order.
-// An example counts only when go test runs it: see runnableExamples. Each
+// An example counts only when go test runs it: see runnableExamples. A line
+// inside a block comment or a raw string can look like a test, so a file with
+// either is parsed to keep only the functions it declares. Each
 // pattern is anchored on a literal prefix, so a line without it is passed
 // over before any match is tried.
 func fileKinds(file string, src []byte, test bool) (string, []string) {
@@ -364,6 +384,16 @@ func fileKinds(file string, src []byte, test bool) (string, []string) {
 		}
 		if strings.HasPrefix(line, "//go:generate") && generateLine.MatchString(line) {
 			generate = true
+		}
+	}
+	if len(tests) > 0 && (bytes.Contains(src, []byte("/*")) || bytes.IndexByte(src, '`') >= 0) {
+		if declared, ok := declaredFuncs(file, src); ok {
+			tests = slices.DeleteFunc(tests, func(name string) bool {
+				keep := declared[name]
+				// A second line with the same name is the one that isn't code.
+				declared[name] = false
+				return !keep
+			})
 		}
 	}
 	if examples {
