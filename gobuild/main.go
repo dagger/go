@@ -1347,8 +1347,8 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 	if path.Clean(gomodcache) != modCacheDir {
 		seed = "\n[ ! -d " + shQuote(gomodcache) + " ] || [ " + shQuote(gomodcache) + " -ef " + modCacheDir + " ] || cp -a " + shQuote(gomodcache) + "/. " + modCacheDir + "/"
 	}
-	script := "set -e\nmkdir -p " + modCacheDir + seed +
-		"\nexport GOMODCACHE=" + modCacheDir + "\nmode=" + shQuote(mode) + "\nsrc=" + shQuote(mountPath) + "\ngomod=" + shQuote(goMod) + `
+	script := "set -e\nmkdir -p " + modCacheDir + seed + "\n" + retryGoProxy +
+		"export GOMODCACHE=" + modCacheDir + "\nmode=" + shQuote(mode) + "\nsrc=" + shQuote(mountPath) + "\ngomod=" + shQuote(goMod) + `
 if [ -z "$mode" ] && [ -n "$(find "$src" -path '*/vendor/modules.txt' | head -n 1)" ]; then
 	work=$(go env GOWORK)
 	if [ -n "$work" ] && [ "$work" != off ]; then
@@ -1718,7 +1718,7 @@ func (b *build) planWith(ctx context.Context, headers *dagger.File, goCmd string
 		// lines of its output that aren't the plan's steps (planErrors),
 		// which go list -e may print before planning hundreds of KB more,
 		// or with none, the end of its output.
-		WithExec([]string{"sh", "-c", b.unpackHeaders() +
+		WithExec([]string{"sh", "-c", retryGoProxy + b.unpackHeaders() +
 			" && cd " + shQuote(b.roots.Cwd) + " && { " + goCmd + " 2> /gobuild/plan.txt" +
 			" || { status=$?; awk '" + planErrors + "' /gobuild/plan.txt | head -n 60 > /gobuild/planerr.txt;" +
 			" if [ -s /gobuild/planerr.txt ]; then cat /gobuild/planerr.txt >&2; else tail -n 40 /gobuild/plan.txt >&2; fi; exit $status; }; }" +
@@ -1789,7 +1789,7 @@ func (b *build) testmains(ctx context.Context, headers *dagger.File, flags, pkgs
 			WithMountedFile("/gobuild/src.hdr", planHdr).
 			WithMountedDirectory("/gobuild/tests", tests).
 			WithEnvVariable("GOCACHE", "/gobuild/plancache").
-			WithExec([]string{"sh", "-c", b.unpackHeaders() +
+			WithExec([]string{"sh", "-c", retryGoProxy + b.unpackHeaders() +
 				" && cp -R /gobuild/tests/. " + shQuote(b.roots.Src) + "/" +
 				" && cd " + shQuote(b.roots.Cwd) + " && { " + shJoin(cmd) + " 2> /gobuild/testmain.err; " +
 				`work=$(sed -n 's/^WORK=//p' /gobuild/testmain.err); ` +

@@ -518,6 +518,42 @@ type E2e {
   }
 
   """
+  Downloads retry only where nothing set a GOPROXY: the one an engine gives
+  its containers, which is in a process's environment but not among the
+  container's variables, wins, and so do the container's own variable, what
+  go env -w wrote and the image's go.env, whose other settings stay. Go 1.20
+  has no go.env. An image go env -w can't write in still works.
+  """
+  goProxyDefaultCheck: Void @check {
+    let base = container.from(gomod.toolImage).withoutEntrypoint
+    let retrying = gomod.retryingGoProxy("https://proxy.golang.org")
+    let plain = gomod.withGoCaches(base)
+    assertGoEnv(plain, "", "GOPROXY", retrying)
+    assertGoEnv(plain, "GOPROXY=http://engine ", "GOPROXY", "http://engine")
+    assertGoEnv(gomod.withGoCaches(container.from("golang:1.20-alpine")), "", "GOPROXY", retrying)
+    assertGoEnv(gomod.withGoCaches(base.withEnvVariable("GOPROXY", "http://own")), "", "GOPROXY", "http://own")
+    assertGoEnv(gomod.withGoCaches(base.withExec(["go", "env", "-w", "GOPROXY=off"])), "", "GOPROXY", "off")
+    let configured = base.withNewFile("/usr/local/go/go.env", "GOPROXY=http://image\nGOSUMDB=sum.example.com\n")
+    assertGoEnv(gomod.withGoCaches(configured), "", "GOPROXY", "http://image")
+    let sumDB = base.withNewFile("/usr/local/go/go.env", "GOPROXY=https://proxy.golang.org,direct\nGOSUMDB=sum.example.com\n")
+    assertGoEnv(gomod.withGoCaches(sumDB), "", "GOPROXY", retrying)
+    assertGoEnv(gomod.withGoCaches(sumDB), "", "GOSUMDB", "sum.example.com")
+    let homeless = base.withEnvVariable("HOME", "/nowhere").withUser("1234:1234")
+    assertGoEnv(gomod.withGoCaches(homeless), "", "GOPROXY", "https://proxy.golang.org,direct")
+    null
+  }
+
+  """
+  Asserts the setting the go command uses in ctr, run with processEnv, such
+  as "A=b ".
+  """
+  let assertGoEnv(ctr: Container!, processEnv: String!, name: String!, want: String!): Void {
+    let got = ctr.withExec(["sh", "-c", processEnv + "go env " + name]).stdout.trimSpace
+    assert(got == want, name + " is " + got + ", not " + want)
+    null
+  }
+
+  """
   The image a download that falls back to a module's origin runs again in
   has the version control commands the go command fetches public modules
   with, and the Go of scannerVersion: a bump of one without the other
