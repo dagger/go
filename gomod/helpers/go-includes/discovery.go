@@ -28,6 +28,14 @@ import (
 const discoveryCatalogFile = "_discovery_index_.json"
 const discoveryModulesDir = "_discovery_modules_"
 
+// discoveryGenerateDir names the scan's tree of the directories go generate
+// may run in, for the go module to match its generate setting's patterns
+// against with the engine's glob, rather than against every directory of the
+// workspace with a Go file. It mirrors the workspace, with one empty file for
+// each such directory, at the path of one of its Go files with a go:generate
+// line. The name of a file in that directory can't also be a directory's.
+const discoveryGenerateDir = "_discovery_generate_"
+
 var (
 	// The go module's test search pattern, with ripgrep's Unicode \w spelled
 	// out: Go's \w is ASCII alone, and a test may be named in any script.
@@ -121,7 +129,40 @@ func (index *localIndex) writeDiscovery(outDir string) error {
 	if err != nil {
 		return err
 	}
+	if err := index.writeGenerateTree(filepath.Join(outDir, discoveryGenerateDir)); err != nil {
+		return err
+	}
 	return os.WriteFile(filepath.Join(outDir, discoveryCatalogFile), data, 0o644)
+}
+
+// writeGenerateTree writes discoveryGenerateDir's tree at tree. It holds the
+// directories of discovery's "g" lines and those generateDirectoriesFor lists,
+// which also lie in directories Go's package patterns leave out, such as
+// testdata. It exists when there are none, so that it can still be searched.
+func (index *localIndex) writeGenerateTree(tree string) error {
+	if err := os.MkdirAll(tree, 0o755); err != nil {
+		return err
+	}
+	facts := index.goFileFacts()
+	written := map[string]bool{}
+	// In the index's order, so that the same workspace gives the same tree.
+	for _, root := range index.moduleRoots {
+		for _, file := range index.goFilesByModule[root] {
+			dir := path.Dir(file)
+			if written[dir] || !(facts[file].generates || strings.ContainsRune(facts[file].kinds, 'g')) {
+				continue
+			}
+			written[dir] = true
+			out := filepath.Join(tree, filepath.FromSlash(file))
+			if err := os.MkdirAll(filepath.Dir(out), 0o755); err != nil {
+				return err
+			}
+			if err := os.WriteFile(out, nil, 0o644); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // The index is small regardless of the number of tests.

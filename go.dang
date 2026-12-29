@@ -471,6 +471,14 @@ type Go {
       and excluding.any { p => paths.any { at => selectedBy(at, [p]) == false } } == false
   }
 
+  # Whether a build exclusion covers a module root, and so every package of the
+  # module: a pattern selects its path and everything under it. A module at the
+  # workspace root is not judged this way, because "!." matches its root and
+  # none of the directories under it.
+  let buildExcluded(root: String!): Boolean! {
+    root != "." and build.any { p => p.hasPrefix("!") and pathMatches(root, p.trimPrefix("!")) }
+  }
+
   # A module's package lines, each split into its fields: "package", the module
   # root, the module-relative directory and the kinds. Split once per line:
   # each field taken is work for every package line, which counts on every
@@ -493,10 +501,29 @@ type Go {
     )
   }
 
+  # The directories that patterns of the generate setting match, in Dagger's
+  # own glob syntax, among those of the scan's tree of generate directories: a
+  # pattern selects the directories of the files `<pattern>/*.go` matches. The
+  # tree has every directory with a go:generate line, so it holds every key
+  # the setting is asked about, and the engine globs it once per pattern.
+  let generateDirectoriesMatching(scan: Directory!, patterns: [String!]!): [String!]! {
+    let tree = scan.directory("_discovery_generate_")
+    let empty: [String!]! = []
+    patterns.reduce(empty) { dirs, pattern =>
+      dirs + tree
+        .glob(pattern.trimSuffix("/") + "/*.go")
+        .filter { file => file.hasSuffix("/") == false }
+        .map { file =>
+          let dir = file.split("/").dropLast(1).join("/")
+          if (dir == "") { "." } else { dir }
+        }
+    }
+  }
+
   # The workspace paths among keys that the generate setting selects. Its
-  # patterns are looked up in gomod, shared by every module, only when there is
-  # a key to select among and a pattern of that kind to look up: "**" matches
-  # every directory with Go files, so it needs no lookup.
+  # patterns are looked up only when there is a key to select among and a
+  # pattern of that kind to look up: "**" matches every directory with Go
+  # files, so it needs no lookup.
   let generateSelected(ws: Workspace!, keys: [String!]!): [String!]! {
     if (keys.length == 0) {
       keys
@@ -506,10 +533,10 @@ type Go {
       let excluded = generate.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
       let everything = included.length == 0 or included.contains("**")
       let includeDirs = if (everything) { empty } else {
-        lib.goFileDirectories(ws, included)
+        generateDirectoriesMatching(discoveryScan(ws), included)
       }
       let excludeDirs = if (excluded.length == 0) { empty } else {
-        lib.goFileDirectories(ws, excluded)
+        generateDirectoriesMatching(discoveryScan(ws), excluded)
       }
       keys.filter { key =>
         (everything or includeDirs.contains(key)) and excludeDirs.contains(key) == false
@@ -647,11 +674,18 @@ type Go {
     )
   }
 
+  # The roots of the modules that have a package line of kind g, as a scan's
+  # discovery index lists them.
+  let rootsWithGenerate(scan: Directory!): [String!]! {
+    let index = scan.file("_discovery_index_.json").asJson
+    JSON.decode(`${index.field(path: ["generators"]).contents}`) :: [String!]!
+  }
+
   # The roots of the modules, at or below the working directory (see
-  # moduleRootsHere), that have a package line of kind g: the discovery index
-  # lists them, so a plan reads only their lines.
+  # moduleRootsHere), that have a package line of kind g, so a plan reads only
+  # their lines.
   let generatorRoots(ws: Workspace!): [String!]! {
-    let withGenerate = JSON.decode(`${discoveryIndex(ws).field(path: ["generators"]).contents}`) :: [String!]!
+    let withGenerate = rootsWithGenerate(discoveryScan(ws))
     moduleRootsHere(ws).filter { root => withGenerate.contains(root) }
   }
 
@@ -665,16 +699,11 @@ type Go {
   """
   generators(ws: Workspace!): GoGenerators! {
     let empty: [String!]! = []
-    let modules = generatorRoots(ws).map { root =>
-      let candidates = generateCandidates(ws, root)
-      let inputs = goModule(ws, root).generatorInputs(ws, candidates)
-      GoGeneratorModule(
-        keys: if (inputs.failure != null) { candidates } else {
-          inputs.directories.map { dir => dir.path }
-        },
-        generation: inputs,
-      )
-    }
+    # Preparing a module's inputs copies its source, so the modules are
+    # prepared at once: the fields of {{ }} run at once, and map is serial.
+    let modules = generatorRoots(ws)
+      .map { root => goModule(ws, root) }.{{generatorModule(ws)}}
+      .map { prepared => prepared.generatorModule }
     GoGenerators(
       paths: sorted(modules.reduce(empty) { keys, mod => keys + mod.keys }),
       mountPath: workspaceMountPath,
@@ -1144,10 +1173,22 @@ type GoModule {
     # both follow it.
     let testing = skipTest(ws) == false
     let scan = tool.discoveryScan(ws)
-    let catalogue = tool.moduleCatalogue(scan, path, testing)
-    # In byte order already: discovery lists a module's packages by workspace path.
-    let paths = tool.packageKeys(ws, catalogue.lines, testing)
     let empty: [String!]! = []
+    # A module has no package to offer when the test setting leaves it out, a
+    # build exclusion covers it and no file of it has a go:generate line. All
+    # three are known without reading its catalogue, which is most of what
+    # asking such a module costs. The scan is still read, so that a failed one
+    # is still raised.
+    let idle = testing == false
+      and tool.buildExcluded(path)
+      and tool.rootsWithGenerate(scan).contains(path) == false
+    # In byte order already: discovery lists a module's packages by workspace path.
+    let catalogue = if (idle) { null } else {
+      tool.moduleCatalogue(scan, path, testing)
+    }
+    let paths = if (idle) { empty } else {
+      tool.packageKeys(ws, catalogue!.lines, testing)
+    }
     let records = if (testing == false) {
       # Build and generate can still offer packages in a module whose tests
       # are skipped; none of their test names need to be fetched.
@@ -1156,7 +1197,7 @@ type GoModule {
       # Both lists are in byte order. Select with a linear merge, avoiding a
       # search through every package record for each selected path.
       let next = 0
-      let selected = catalogue.packages.filter { pkg =>
+      let selected = catalogue!.packages.filter { pkg =>
         if (next < paths.length and pkg.directory == paths[next]!) {
           next = next + 1
           true
@@ -1304,8 +1345,9 @@ type GoModule {
   let selectGenerate(ws: Workspace!, dirs: [String!]!): [String!]! {
     let included = generatePatterns.filter { p => p.hasPrefix("!") == false }
     let excluded = generatePatterns.filter { p => p.hasPrefix("!") }.map { p => p.trimPrefix("!") }
-    let includeDirs = lib.goFileDirectories(ws, included)
-    let excludeDirs = lib.goFileDirectories(ws, excluded)
+    let scan = lib.scan(ws, generate: true)
+    let includeDirs = tool.generateDirectoriesMatching(scan, included)
+    let excludeDirs = tool.generateDirectoriesMatching(scan, excluded)
     dirs.filter { dir =>
       (included.length == 0 or includeDirs.any { match => match == dir })
         and excludeDirs.any { match => match == dir } == false
@@ -1576,6 +1618,21 @@ type GoModule {
   """
   let generateExec(ws: Workspace!, dirs: [String!]!): Container! {
     generateExecFrom(prepareGeneration(ws, dirs))
+  }
+
+  # This module's share of Go.generators.
+  let generatorModule(ws: Workspace!): GoGeneratorModule! {
+    let candidates = tool.generateCandidates(ws, path)
+    let inputs = generatorInputs(ws, candidates)
+    # A source is copied when it is first asked for, which would otherwise be
+    # as Go.generators returns, one module after another. Ask here.
+    if (inputs.source != null) { inputs.source!.id }
+    GoGeneratorModule(
+      keys: if (inputs.failure != null) { candidates } else {
+        inputs.directories.map { dir => dir.path }
+      },
+      generation: inputs,
+    )
   }
 
   # The generation inputs of the directories that may have a generator (the
