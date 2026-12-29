@@ -96,6 +96,31 @@ func TestFileKindsFindsUnicodeTestNames(t *testing.T) {
 	}
 }
 
+// A line inside a block comment or a raw string is not a test, however much it
+// looks like one.
+func TestFileKindsSkipsUndeclaredTests(t *testing.T) {
+	const live = "\nfunc TestLive(t *testing.T) {}\n"
+	for name, tc := range map[string]struct {
+		src   string
+		kinds string
+		tests []string
+	}{
+		"block comment":           {"/*\nfunc TestDisabled(t *testing.T) {}\n*/\n" + live, "t", []string{"TestLive"}},
+		"raw string":              {"const src = `\nfunc TestFixture(t *testing.T) {}\n`\n" + live, "t", []string{"TestLive"}},
+		"only a block comment":    {"/*\nfunc TestDisabled(t *testing.T) {}\n*/\n", "", nil},
+		"same name as a real one": {"/*\nfunc TestLive(t *testing.T) {}\n*/\n" + live, "t", []string{"TestLive"}},
+		// go test reports the syntax error, so discovery keeps what it saw.
+		"does not parse": {"/* */ func {\n" + live, "t", []string{"TestLive"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kinds, tests := fileKinds("x_test.go", []byte("package x\n\nimport \"testing\"\n\n"+tc.src), true)
+			if kinds != tc.kinds || !slices.Equal(tests, tc.tests) {
+				t.Errorf("fileKinds = %q, %q; want %q, %q", kinds, tests, tc.kinds, tc.tests)
+			}
+		})
+	}
+}
+
 func TestScanIndexesTestNames(t *testing.T) {
 	root := writeTree(t, map[string]string{
 		"go.mod": "module example.com/root\n\ngo 1.26.1\n",
