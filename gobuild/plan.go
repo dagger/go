@@ -937,9 +937,13 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 		// the plan names the machine that made the plan, and a script that
 		// names no machine is the same, and finds the same package build,
 		// on every machine.
-		if heredocTarget == "" && reToolDir.MatchString(l) {
-			l = reToolDir.ReplaceAllLiteralString(l, "/pkg/tool/$gohost/")
-			toolDir = true
+		toolAt := -1
+		if heredocTarget == "" {
+			if dir := planToolDir(l); dir != nil {
+				l = l[:dir[0]] + "/pkg/tool/$gohost/" + l[dir[1]:]
+				toolDir = true
+				toolAt = dir[0]
+			}
 		}
 		link := b.isLink && i == b.linkAt-1
 		if !link && strings.Contains(l, "-buildid") {
@@ -947,14 +951,15 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 		}
 		// The go command leaves -c out when it would be 1, so the value is
 		// put in one place on every compile rather than replaced.
-		if reCompile.MatchString(l) {
+		const compile = "/pkg/tool/$gohost/compile "
+		if toolAt >= 0 && strings.HasPrefix(l[toolAt:], compile) {
 			cutSyso = cutsSysoSuffix(l)
-			l = reConc.ReplaceAllString(l, "")
+			l = l[:toolAt] + reConc.ReplaceAllString(l[toolAt:], "")
 			flags := " -c=" + conc + gcStart(l) + " "
 			if b.splits() {
 				flags += "-linkobj /work/" + b.name + "/" + b.linkOutput() + " "
 			}
-			l = reCompile.ReplaceAllString(l, "${1}"+flags)
+			l = l[:toolAt+len(compile)-1] + flags + l[toolAt+len(compile):]
 		}
 		l, byGopack := packStep(l)
 		packs = packs || byGopack
@@ -1029,6 +1034,55 @@ func (b *block) script(blocks map[string]*block, conc string) string {
 		prelude += gopack(!cutSyso)
 	}
 	return "set -e\n# " + b.importPath + "\n" + prelude + "mkdir -p " + strings.Join(dirs, " ") + "\n" + body.String()
+}
+
+// planToolDir finds the host directory of a Go tool in the command's
+// executable position. A module's own pkg/tool path in an argument or cd
+// is not a tool, even if its last component happens to be a tool's name.
+func planToolDir(line string) []int {
+	if isCd(line) {
+		return nil
+	}
+	words := shellWords(line)
+	i := 0
+	for i < len(words) && reEnv.MatchString(words[i]) {
+		i++
+	}
+	if i == len(words) {
+		return nil
+	}
+	tool := words[i]
+	if !reToolDir.MatchString(tool) {
+		// -toolexec can prefix the Go tool with a wrapper and its flags.
+		if !strings.HasPrefix(tool, "/") && !strings.HasPrefix(tool, "./") {
+			return nil
+		}
+		tool = ""
+		for i++; i < len(words); i++ {
+			// Module sources can contain pkg/tool too, including a directory
+			// named like the host and a file named like a Go tool.
+			if reToolDir.MatchString(words[i]) && !strings.Contains(words[i], "/pkg/mod/") {
+				tool = words[i]
+				break
+			}
+			if !strings.HasPrefix(words[i], "-") {
+				return nil
+			}
+		}
+	}
+	if tool == "" || strings.Contains(tool, "/pkg/mod/") {
+		return nil
+	}
+	dir := reToolDir.FindStringIndex(tool)
+	// Match the selected shell word, not an earlier environment assignment
+	// containing the same path. Include one byte of the directory so the
+	// prefix counts the word even when the tool path starts at column zero.
+	for _, raw := range reToolDir.FindAllStringIndex(line, -1) {
+		if line[raw[0]:raw[1]] == tool[dir[0]:dir[1]] && len(shellWords(line[:raw[0]+1])) == i+1 {
+			return raw
+		}
+	}
+	return nil
 }
 
 // isCd reports whether a plan line changes directory: the go command's own
