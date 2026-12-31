@@ -77,7 +77,7 @@ func (m *Gobuild) ModuleProxy(
 	// No module cache is read first: the downloads come from GOPROXY alone.
 	// The download's own module cache, as the one to read first, is one
 	// downloadModule skips.
-	d := &downloader{public: public, private: caller, privatePatterns: privatePatterns, vcsImage: m.VcsImage, gomodcache: modCacheDir,
+	d := &downloader{public: public, private: caller, privatePatterns: privatePatterns, vcsImage: m.VcsImage, enginePlatform: m.EnginePlatform, gomodcache: modCacheDir,
 		sums: parseGoSums([]string{sums}), hdr: m.Gohdr}
 	var entries []sumEntry
 	for _, e := range d.sums {

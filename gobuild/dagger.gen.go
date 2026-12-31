@@ -46,21 +46,24 @@ func convertSlice[I any, O any](in []I, f func(I) O) []O {
 
 func (r Gobuild) MarshalJSON() ([]byte, error) {
 	var concrete struct {
-		ToolImage string
-		Gohdr     *dagger.Directory
-		VcsImage  string
+		ToolImage      string
+		Gohdr          *dagger.Directory
+		VcsImage       string
+		EnginePlatform string
 	}
 	concrete.ToolImage = r.ToolImage
 	concrete.Gohdr = r.Gohdr
 	concrete.VcsImage = r.VcsImage
+	concrete.EnginePlatform = r.EnginePlatform
 	return json.Marshal(&concrete)
 }
 
 func (r *Gobuild) UnmarshalJSON(bs []byte) error {
 	var concrete struct {
-		ToolImage string
-		Gohdr     *dagger.Directory
-		VcsImage  string
+		ToolImage      string
+		Gohdr          *dagger.Directory
+		VcsImage       string
+		EnginePlatform string
 	}
 	err := json.Unmarshal(bs, &concrete)
 	if err != nil {
@@ -69,6 +72,7 @@ func (r *Gobuild) UnmarshalJSON(bs []byte) error {
 	r.ToolImage = concrete.ToolImage
 	r.Gohdr = concrete.Gohdr
 	r.VcsImage = concrete.VcsImage
+	r.EnginePlatform = concrete.EnginePlatform
 	return nil
 }
 
@@ -1050,7 +1054,14 @@ func DaggerDispatch(ctx context.Context, parentJSON []byte, parentName string, f
 					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg vcsImage", err))
 				}
 			}
-			return New(toolImage, gohdr, vcsImage), nil
+			var enginePlatform string
+			if inputArgs["enginePlatform"] != nil {
+				err = json.Unmarshal([]byte(inputArgs["enginePlatform"]), &enginePlatform)
+				if err != nil {
+					panic(fmt.Errorf("%s: %w", "failed to unmarshal input arg enginePlatform", err))
+				}
+			}
+			return New(toolImage, gohdr, vcsImage, enginePlatform), nil
 		default:
 			return nil, fmt.Errorf("unknown function %s", fnName)
 		}

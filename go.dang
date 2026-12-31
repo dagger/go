@@ -639,7 +639,7 @@ type Go {
   fails, or doesn't match, fails the call.
   """
   moduleProxy(goSum: File!): Directory! {
-    gobuild(toolImage: gomod.toolImage, gohdr: gomod.gohdr, vcsImage: gomod.vcsImage).moduleProxy(
+    gobuild(toolImage: gomod.toolImage, gohdr: gomod.gohdr, vcsImage: gomod.vcsImage, enginePlatform: gomod.hostPlatform).moduleProxy(
       goSum: goSum,
       image: if (base == null) { gomod.goImage(version ?? gomod.scannerVersion) } else { "" },
       from: if (base == null) { null } else { base!.withoutEntrypoint },
@@ -1255,7 +1255,13 @@ type GoModule {
   ship. A public module's download that needs git runs again in the
   library's vcsImage.
   """
-  let builder: Gobuild! { gobuild(toolImage: gomod.toolImage, gohdr: gomod.gohdr, vcsImage: gomod.vcsImage) }
+  let builder: Gobuild! { builderFor(gomod.hostPlatform) }
+
+  # builder, for a cache of engines of a platform: an engine finds what a build
+  # downloads where it's declared for the engine's own.
+  let builderFor(enginePlatform: String!): Gobuild! {
+    gobuild(toolImage: gomod.toolImage, gohdr: gomod.gohdr, vcsImage: gomod.vcsImage, enginePlatform: enginePlatform)
+  }
 
   """
   Whether tests are skipped for this module.
@@ -2807,7 +2813,9 @@ type GoModule {
       raise "Go module " + path + ": a gccgo build has no archives"
     }
     {
-      let cache = builder.archiveBuilds(
+      # They fill the cache of engines of the platform they're compiled for,
+      # as an engine image's are made on an engine of another.
+      let cache = builderFor(platform ?? gomod.hostPlatform).archiveBuilds(
         base: ctr,
         image: compileImage(toolchainVersion(ws), true),
         from: compileFrom(toolchainVersion(ws), true),

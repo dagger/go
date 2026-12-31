@@ -75,7 +75,7 @@ func (m *Gobuild) Discover(
 	replaces []string,
 ) (_ *Discovery, rerr error) {
 	defer reportExec(&rerr)
-	d := &downloader{public: public, private: private, privatePatterns: privatePatterns, vcsImage: m.VcsImage, gomodcache: gomodcache,
+	d := &downloader{public: public, private: private, privatePatterns: privatePatterns, vcsImage: m.VcsImage, enginePlatform: m.EnginePlatform, gomodcache: gomodcache,
 		sums: parseGoSums([]string{sums}), target: newTarget(goenv, tags), hdr: m.Gohdr, own: own, replaces: parseReplaceArgs(replaces)}
 	// They are followed as from a package of a source that imports them
 	// and provides none of them.
@@ -126,7 +126,7 @@ func (d *downloader) discoverOnce(ctx context.Context, toolImage, goenv string, 
 	if len(d.replaces) > 0 {
 		opts.Replaces = replaceArgs(d.replaces)
 	}
-	call := self.Connect().Gobuild(toolImage, d.hdr, d.vcsImage).Discover(d.public, d.gomodcache, goSum(d.sums), goenv, imports, plan, own, opts)
+	call := self.Connect().Gobuild(toolImage, d.hdr, d.vcsImage, d.enginePlatform).Discover(d.public, d.gomodcache, goSum(d.sums), goenv, imports, plan, own, opts)
 	followed, err := call.Followed(ctx)
 	if err != nil {
 		return nil, err

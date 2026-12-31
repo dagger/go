@@ -34,6 +34,8 @@ type Gobuild struct {
 	Gohdr *dagger.Directory
 	// +private
 	VcsImage string
+	// +private
+	EnginePlatform string
 }
 
 func New(
@@ -52,8 +54,12 @@ func New(
 	// module's download that falls back to its origin and finds no such
 	// command runs again in it (downloader.fetch). Empty, it doesn't.
 	vcsImage string,
+	// The platform of the engines that are to find in their cache what a build
+	// downloads (downloader.enginePlatform), as GOOS/GOARCH: the engine's own,
+	// or that of the engine image the build fills a cache for.
+	enginePlatform string,
 ) *Gobuild {
-	return &Gobuild{ToolImage: toolImage, Gohdr: gohdr, VcsImage: vcsImage}
+	return &Gobuild{ToolImage: toolImage, Gohdr: gohdr, VcsImage: vcsImage, EnginePlatform: enginePlatform}
 }
 
 // bare runs an exec as its command alone: none of these execs call Dagger,
@@ -1145,6 +1151,9 @@ type build struct {
 	// vcsImage is Gobuild's: where a public module's download that needs a
 	// version control command runs again.
 	vcsImage string
+	// enginePlatform is Gobuild's: the platform the build's downloads are
+	// declared for.
+	enginePlatform string
 	// target is what the build compiles for.
 	target target
 	// shared is the import paths whose packages the dependency call compiles
@@ -1291,7 +1300,7 @@ func setup(ctx context.Context, m *Gobuild, ctr *dagger.Container, image string,
 	if err := checkFlags(append(append([]string(nil), flags...), envFlags...)); err != nil {
 		return nil, err
 	}
-	b := &build{base: base, src: source, roots: roots{Src: mountPath, Mod: gomodcache, Cwd: cwd}, toolImage: toolImage, vcsImage: m.VcsImage, hdr: hdr, goflags: envFlags}
+	b := &build{base: base, src: source, roots: roots{Src: mountPath, Mod: gomodcache, Cwd: cwd}, toolImage: toolImage, vcsImage: m.VcsImage, enginePlatform: m.EnginePlatform, hdr: hdr, goflags: envFlags}
 	b.symlinks = sync.OnceValues(func() (map[string][]string, error) { return b.sourceSymlinks(ctx) })
 	// The module cache is made from the build's go.sums: the main module's,
 	// those of a go.work's modules and its go.work.sum, or the alternate
@@ -1434,7 +1443,7 @@ go env GOOS GOARCH CGO_ENABLED GOVERSION > /gobuild/goenv
 		if private, err = withGobuildWritable(ctx, caller); err != nil {
 			return nil, err
 		}
-		d := &downloader{public: public, private: private, vcsImage: b.vcsImage, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr,
+		d := &downloader{public: public, private: private, vcsImage: b.vcsImage, enginePlatform: b.enginePlatform, gomodcache: gomodcache, sums: entries, target: b.target, hdr: b.hdr,
 			replaces: replacementsIn(parseModuleReplaces(replaceFile), entries)}
 		// The modules the go command fetches directly rather than through a
 		// proxy: GONOPROXY's, or GOPRIVATE's when it's unset or empty.

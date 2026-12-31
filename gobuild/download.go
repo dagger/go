@@ -149,9 +149,11 @@ type downloader struct {
 	privatePatterns string
 	// vcsImage is where a public module's download that needs a version
 	// control command runs again (fetch); empty, it doesn't.
-	vcsImage        string
-	gomodcache      string
-	sums            []sumEntry
+	vcsImage string
+	// enginePlatform is the platform every download is declared for (fetch).
+	enginePlatform string
+	gomodcache     string
+	sums           []sumEntry
 	// target is what discover evaluates build constraints against.
 	target target
 	// hdr is gohdr, for every machine an engine runs on (Gobuild's gohdr).
@@ -380,10 +382,7 @@ func (d *downloader) reach(ctx context.Context, src sourceImports, pkgDirs []str
 // loadModule downloads a module version and reads the list of its Go files'
 // imports its plan pack has.
 func (d *downloader) loadModule(ctx context.Context, e sumEntry) (*dagger.Directory, string, error) {
-	// A download is the same whichever platform made it.
-	dir, err := d.fetch(ctx, e, func(ctr *dagger.Container) *dagger.Directory {
-		return downloadModule(ctr, d.hdr, d.gomodcache, e).WithPlatform(core.Platform(d.target.platform()))
-	})
+	dir, err := d.download(ctx, e)
 	if err != nil {
 		return nil, "", err
 	}
@@ -968,11 +967,21 @@ func (d *downloader) download(ctx context.Context, e sumEntry) (*dagger.Director
 // with git, Mercurial or Subversion. Only that download pulls vcsImage, and
 // only its download is keyed by it. It is checked against go.sum wherever
 // it ran.
+//
+// A module version is the same whichever machine downloads it and whatever a
+// build targets. So every download is declared for the platform of the engine
+// that is to find it (Directory.withPlatform), and a build of any target
+// there finds the one it has. An engine image ships its downloads declared for
+// its own platform, wherever they were made. A download is declared before it
+// is synced: only then does one that another engine made answer for it.
 func (d *downloader) fetch(ctx context.Context, e sumEntry, run func(*dagger.Container) *dagger.Directory) (*dagger.Directory, error) {
-	if d.privatePatterns != "" && matchPrefixPatterns(d.privatePatterns, e.path) {
-		return run(d.private).Sync(ctx)
+	declared := func(ctr *dagger.Container) *dagger.Directory {
+		return run(ctr).WithPlatform(core.Platform(d.enginePlatform))
 	}
-	dir, err := run(d.public).Sync(ctx)
+	if d.privatePatterns != "" && matchPrefixPatterns(d.privatePatterns, e.path) {
+		return declared(d.private).Sync(ctx)
+	}
+	dir, err := declared(d.public).Sync(ctx)
 	if err == nil || d.vcsImage == "" || !missingVCS(err) {
 		return dir, err
 	}
@@ -980,7 +989,7 @@ func (d *downloader) fetch(ctx context.Context, e sumEntry, run func(*dagger.Con
 	if err != nil {
 		return nil, fmt.Errorf("download container with version control commands: %w", err)
 	}
-	return run(vcs).Sync(ctx)
+	return declared(vcs).Sync(ctx)
 }
 
 // missingVCS reports whether err is a failed exec whose go command needed a
