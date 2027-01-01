@@ -278,7 +278,7 @@ func (b *build) dependencies(ctx context.Context, w *walker, nodes map[string]*n
 	}
 	if len(split) > 0 {
 		go func() {
-			files, err := self.Connect().Gobuild(b.toolImage, b.hdr, b.vcsImage).LinkObjects(ctx, splitDirs, splitFiles)
+			files, err := self.Connect().Gobuild(b.toolImage, b.hdr, b.vcsImage, b.enginePlatform).LinkObjects(ctx, splitDirs, splitFiles)
 			if err == nil && len(files) != len(split) {
 				err = fmt.Errorf("the object code call read %d files for %d packages", len(files), len(split))
 			}
@@ -334,7 +334,7 @@ func (b *build) dependencyCall(ctx context.Context, w *walker, pkgs []*node, lay
 	if err != nil {
 		return nil, err
 	}
-	return self.Connect().Gobuild(b.toolImage, b.hdr, b.vcsImage).Dependencies(w.base, w.platform, b.roots.Mod, names, dirs, file,
+	return self.Connect().Gobuild(b.toolImage, b.hdr, b.vcsImage, b.enginePlatform).Dependencies(w.base, w.platform, b.roots.Mod, names, dirs, file,
 		self.GobuildDependenciesOpts{ImportedNames: importedNames, Imported: imported}), nil
 }
 

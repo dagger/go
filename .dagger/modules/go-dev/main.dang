@@ -2346,6 +2346,16 @@ type GoDev {
     assert(downloads.length == 1, "archive builds: " + toString(downloads.length) + " downloads, for 1 module download")
     let distinct = builds.reduce([]) { seen, d => if (seen.contains(d)) { seen } else { seen + [d] } }
     assert(distinct.length == builds.length, "archive builds repeat a build")
+    # What they ship for engines of a platform, a build finds there whatever it
+    # targets: its downloads are declared for the engine, not for the target.
+    let shipped = mod.archiveBuilds(ws, dependencies: true, packages: ["."], noTests: true, platform: "windows/arm64").downloads.{{id}}.map { d => toString(d.id) }.join(" ")
+    let sums = ws.file(downloadsFixturePath + "/go.sum").contents
+    ["linux/amd64", "windows/arm64"].each { target =>
+      let found = downloadsFound(built.tool, sums, "windows/arm64", target)
+      assert(found == shipped, "a build for " + target + " asks a windows/arm64 engine for the downloads " + found + ", and the archive builds for its image have " + shipped)
+      null
+    }
+    assert(downloadsFound(built.tool, sums, "linux/amd64", "windows/arm64") != shipped, "engines of two platforms are asked for one download")
     assert(built.tool.entries.contains("gohdr"), "archive builds: the tool is " + built.tool.entries.join(", ") + ", without gohdr")
     assert(built.manifestTool.entries.contains("write-manifest"), "archive builds: the manifest tool is " + built.manifestTool.entries.join(", ") + ", without write-manifest")
     assert(built.manifestSource.entries.contains("go.mod"), "archive builds: the manifest tool's source is " + built.manifestSource.entries.join(", ") + ", without go.mod")
@@ -2356,6 +2366,21 @@ type GoDev {
     assert(every.length == 1, "archive builds of every package of a module under testdata/: " + toString(every.length) + " downloads, for 1 module download")
     let everyArchived = mod.archives(ws).directory("archives").entries
     assert(everyArchived.length > 0, "the archives of every package of a module under testdata/ hold no archive")
+  }
+
+  # The IDs of the downloads that a build for target of golang.org/x/sync's
+  # errgroup asks an engine of enginePlatform for.
+  let downloadsFound(tool: Directory!, sums: String!, enginePlatform: String!, target: String!): String! {
+    let image = go.image(version: "1.27.3")
+    gobuild(toolImage: image, gohdr: tool, vcsImage: "", enginePlatform: enginePlatform).discover(
+      public: container.from(image),
+      gomodcache: "/go/pkg/mod",
+      sums: sums,
+      goenv: target.split("/").join("\n") + "\n0\ngo1.27.3\n",
+      imports: ["golang.org/x/sync/errgroup"],
+      planImports: ["golang.org/x/sync/errgroup"],
+      own: [],
+    ).downloads.{{id}}.map { d => toString(d.id) }.join(" ")
   }
 
   """
